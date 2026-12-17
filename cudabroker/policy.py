@@ -7,14 +7,14 @@ from typing import Literal
 from .config import BrokerConfig
 from .store import BrokerStore, Lease
 
-AcquireStatus = Literal["granted", "queued"]
+AcquireStatus = Literal["granted", "queued", "cancelled"]
 MAX_QUEUE_SKIPS = 3
 
 
 @dataclass
 class AcquireResult:
     status: AcquireStatus
-    lease: Lease
+    lease: Lease | None
     evicted: list[str]
 
 
@@ -73,6 +73,9 @@ class Policy:
 
     def acquire(self, model_id: str, client_id: str, worker_id: str | None = None, request_id: str | None = None) -> AcquireResult:
         with self.store.lock:
+            self.store.prune_tombstones()
+            if request_id and (model_id, client_id, worker_id, request_id) in self.store.tombstones:
+                return AcquireResult("cancelled", None, [])
             existing = self.store.find_request_lease(model_id, client_id, worker_id, request_id)
             if existing is not None:
                 # Repeated acquire is also a heartbeat for a waiter. Do not let
@@ -99,6 +102,25 @@ class Policy:
 
             evicted = ttl_evicted or self._evict_for(model_id)
             return AcquireResult("queued", self.store.new_lease(model_id, client_id, "queued", worker_id, request_id), evicted)
+    def cancel(self, model_id: str, client_id: str, worker_id: str | None, request_id: str) -> str:
+        with self.store.lock:
+            self.store.prune_tombstones()
+            key = (model_id, client_id, worker_id, request_id)
+            previous = self.store.tombstones.get(key)
+            if previous is None and len(self.store.tombstones) >= self.store.tombstone_limit:
+                return "unavailable"
+            lease = self.store.find_request_lease(*key)
+            if lease and lease.state == "inference_active":
+                outcome = "running"
+            elif lease:
+                self.store.release(lease.lease_id)
+                outcome = "cancelled"
+            else:
+                outcome = previous[1] if previous and previous[1] != "running" else "not_found"
+            self.store.tombstones[key] = (time.time() + self.store.tombstone_horizon, outcome)
+            if outcome == "cancelled":
+                self.try_promote_queue()
+            return outcome
 
     def try_promote_queue(self) -> None:
         with self.store.lock:

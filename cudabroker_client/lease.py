@@ -3,9 +3,10 @@ from __future__ import annotations
 import asyncio
 import time
 import uuid
+from threading import Event, Lock
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
-from typing import AsyncIterator, Iterator
+from typing import AsyncIterator, Iterator, Literal
 
 from .config import ClientConfig
 from .transport import AsyncBrokerTransport, BrokerTransport
@@ -44,6 +45,66 @@ class LeaseHandle:
     def evict_ack(self) -> None:
         if not self.local_mode:
             self.transport.post("/v1/evict_ack", {"lease_id": self.lease_id})
+@dataclass
+class AcquisitionOutcome:
+    status: Literal["cancelled", "granted", "running", "unknown"]
+    lease: LeaseHandle | None = None
+
+class CancellableAcquisition:
+    def __init__(self, model_id: str, vram_mb: float | None = None, gpu_priority: int = 0,
+                 cpu_capable: bool = False, ttl_seconds: float = 600,
+                 client_id: str | None = None, wait_seconds: float = 15,
+                 worker_id: str | None = None, request_id: str | None = None,
+                 transport: BrokerTransport | None = None):
+        cfg = ClientConfig()
+        self.transport = transport or BrokerTransport(cfg)
+        self.payload = _acquire_payload(cfg, model_id, vram_mb, gpu_priority, cpu_capable,
+                                        ttl_seconds, client_id, wait_seconds, worker_id, request_id)
+        self.payload["wait_seconds"] = 0
+        self.retry_interval = min(2.0, max(0.25, wait_seconds / 5))
+        self.cancelled = Event()
+        self._done = Event()
+        self._lock = Lock()
+        self._outcome = AcquisitionOutcome("unknown")
+
+    def cancel(self) -> AcquisitionOutcome:
+        with self._lock:
+            if self.cancelled.is_set():
+                first = False
+            else:
+                self.cancelled.set()
+                first = True
+        if first:
+            try:
+                identity = {key: self.payload[key] for key in ("model_id", "client_id", "worker_id", "request_id")}
+                response = self.transport.post("/v1/cancel", identity)
+                status = response.data.get("status") if response.ok and not response.local_mode else None
+                self._outcome = AcquisitionOutcome("cancelled" if status in {"cancelled", "not_found"} else "running" if status == "running" else "unknown")
+            except Exception:
+                self._outcome = AcquisitionOutcome("unknown")
+            finally:
+                self._done.set()
+        else:
+            self._done.wait()
+        return self._outcome
+
+    def acquire(self) -> AcquisitionOutcome:
+        while not self.cancelled.is_set():
+            response = self.transport.post("/v1/acquire", self.payload)
+            if self.cancelled.is_set():
+                break
+            if not response.ok or response.local_mode:
+                return AcquisitionOutcome("unknown")
+            status = response.data.get("status")
+            if status == "cancelled":
+                return AcquisitionOutcome("cancelled")
+            if status == "granted":
+                return AcquisitionOutcome("granted", LeaseHandle(response.data["lease_id"], self.transport))
+            if status != "queued":
+                return AcquisitionOutcome("unknown")
+            self.cancelled.wait(self.retry_interval)
+        self._done.wait()
+        return self._outcome
 
 
 @dataclass

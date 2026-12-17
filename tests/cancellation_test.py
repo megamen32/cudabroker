@@ -1,0 +1,141 @@
+import time
+from threading import Event, Thread
+
+from cudabroker.config import BrokerConfig
+from cudabroker.policy import Policy
+from cudabroker.store import BrokerStore, ModelInfo
+from cudabroker_client.lease import CancellableAcquisition
+from cudabroker_client.transport import TransportResponse
+
+
+def setup_policy():
+    store = BrokerStore()
+    store.register(ModelInfo("model", "client", declared_vram_mb=10))
+    policy = Policy(store, BrokerConfig(strict=True))
+    return store, policy
+
+
+def test_cancel_queued_and_repeat():
+    store, policy = setup_policy()
+    policy.acquire("model", "client", "w", "first")
+    queued = policy.acquire("model", "client", "w", "second").lease
+    assert policy.cancel("model", "client", "w", "second") == "cancelled"
+    assert queued.status == "released"
+    assert policy.cancel("model", "client", "w", "second") == "cancelled"
+    assert policy.acquire("model", "client", "w", "second").status == "cancelled"
+
+
+def test_cancel_grant_and_refuse_running():
+    store, policy = setup_policy()
+    lease = policy.acquire("model", "client", "w", "one").lease
+    assert policy.cancel("model", "client", "w", "one") == "cancelled"
+    assert lease.status == "released"
+    lease = policy.acquire("model", "client", "w", "two").lease
+    lease.state = "inference_active"
+    assert policy.cancel("model", "client", "w", "two") == "running"
+    assert lease.status == "active"
+    assert policy.acquire("model", "client", "w", "two").status == "cancelled"
+
+
+def test_cancel_missing_and_expiry(monkeypatch):
+    store, policy = setup_policy()
+    now = time.time()
+    monkeypatch.setattr("cudabroker.store.time.time", lambda: now)
+    assert policy.cancel("model", "client", "w", "missing") == "not_found"
+    assert policy.acquire("model", "client", "w", "missing").status == "cancelled"
+    monkeypatch.setattr("cudabroker.store.time.time", lambda: now + 601)
+    assert policy.acquire("model", "client", "w", "missing").status == "granted"
+
+
+def test_cancel_capacity_does_not_evict_live_tombstones():
+    store = BrokerStore(tombstone_limit=1)
+    policy = Policy(store, BrokerConfig(strict=True))
+    assert policy.cancel("m", "c", "w", "one") == "not_found"
+    assert policy.cancel("m", "c", "w", "two") == "unavailable"
+    assert policy.acquire("m", "c", "w", "one").status == "cancelled"
+
+
+def test_client_cancel_while_queued():
+    class Transport:
+        def post(self, path, payload):
+            if path == "/v1/cancel":
+                return TransportResponse(True, {"status": "cancelled"})
+            acquisition.cancel()
+            return TransportResponse(True, {"status": "queued", "lease_id": "x"})
+    acquisition = CancellableAcquisition("model", transport=Transport())
+    result = acquisition.acquire()
+    assert result.status == "cancelled"
+    assert result.lease is None
+
+
+def test_client_acquire_does_not_long_poll_past_transport_timeout():
+    class Transport:
+        def post(self, path, payload):
+            assert payload["wait_seconds"] == 0
+            return TransportResponse(True, {"status": "granted", "lease_id": "x"})
+    assert CancellableAcquisition("model", transport=Transport()).acquire().status == "granted"
+
+
+def test_client_cancel_after_grant():
+    class Transport:
+        calls = []
+        def post(self, path, payload):
+            self.calls.append(path)
+            return TransportResponse(True, {"status": "cancelled"} if path == "/v1/cancel" else {"status": "granted", "lease_id": "x"})
+    transport = Transport()
+    acquisition = CancellableAcquisition("model", transport=transport)
+    assert acquisition.acquire().status == "granted"
+    assert acquisition.cancel().status == "cancelled"
+    assert transport.calls == ["/v1/acquire", "/v1/cancel"]
+
+
+def test_client_unknown_cancel_is_not_cancelled():
+    class Transport:
+        def post(self, path, payload):
+            return TransportResponse(False, {}, True)
+    acquisition = CancellableAcquisition("model", transport=Transport())
+    assert acquisition.cancel().status == "unknown"
+    assert acquisition.acquire().status == "unknown"
+
+
+def test_client_exception_cancel_is_unknown():
+    class Transport:
+        def post(self, path, payload):
+            raise TimeoutError("outcome unknown")
+    acquisition = CancellableAcquisition("model", transport=Transport())
+    assert acquisition.cancel().status == "unknown"
+
+
+def test_client_cancel_during_inflight_grant():
+    entered, finish = Event(), Event()
+    class Transport:
+        def post(self, path, payload):
+            if path == "/v1/cancel":
+                finish.set()
+                return TransportResponse(True, {"status": "cancelled"})
+            entered.set()
+            assert finish.wait(2)
+            return TransportResponse(True, {"status": "granted", "lease_id": "x"})
+    acquisition = CancellableAcquisition("model", transport=Transport())
+    outcomes = []
+    thread = Thread(target=lambda: outcomes.append(acquisition.acquire()))
+    thread.start()
+    assert entered.wait(2)
+    assert acquisition.cancel().status == "cancelled"
+    thread.join(2)
+    assert not thread.is_alive()
+    assert outcomes[0].status == "cancelled"
+
+
+def test_http_cancel_and_late_acquire(monkeypatch):
+    from fastapi.testclient import TestClient
+    import cudabroker.server as server
+    store, policy = setup_policy()
+    monkeypatch.setattr(server, "store", store)
+    monkeypatch.setattr(server, "policy", policy)
+    client = TestClient(server.app)
+    identity = {"model_id": "model", "client_id": "client", "worker_id": "w", "request_id": "late"}
+    assert client.post("/v1/cancel", json=identity).json()["status"] == "not_found"
+    result = client.post("/v1/acquire", json={**identity, "wait_seconds": 0})
+    assert result.status_code == 200
+    assert result.json()["status"] == "cancelled"

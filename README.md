@@ -45,6 +45,27 @@ A typical lifecycle:
 
 ## Install
 
+### Cancellable acquisition
+
+`CancellableAcquisition(model_id, ..., request_id=...)` preserves one acquisition
+identity. Run `acquisition.acquire()` in the worker and call
+`acquisition.cancel()` from the request cancellation path. Both return an
+`AcquisitionOutcome`: `granted` carries `.lease`; `cancelled`, `running`, and
+`unknown` do not. `unknown` is not proof of cancellation. A caller must check
+`acquisition.cancelled.is_set()` before loading or starting inference and
+coordinate that transition with its cancellation handler. `cancel()` sends an
+identity cancellation even after a grant; it never assumes a lost response means
+success. The existing `gpu_lease` API is unchanged.
+
+`POST /v1/cancel` accepts `model_id`, `client_id`, `worker_id`, and a nonempty
+`request_id`. It returns `cancelled`, `running`, or `not_found`; the last also
+records a tombstone. Acquisitions with that identity return `cancelled` while
+the tombstone is live. Tombstones are process-local, expire after
+`CUDABROKER_CANCELLATION_HORIZON` seconds (default 600), and are limited by
+`CUDABROKER_CANCELLATION_LIMIT` (default 10000). At capacity, new cancellations
+return HTTP 503 rather than discard an unexpired tombstone. A broker restart
+clears these in-memory tombstones.
+
 From a checkout:
 
 ```bash

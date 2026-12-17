@@ -7,7 +7,7 @@ from contextlib import asynccontextmanager
 from typing import Literal
 
 import uvicorn
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
 from .config import get_config
@@ -17,7 +17,7 @@ from .store import BrokerStore, LeaseState, ModelInfo
 
 log = logging.getLogger("cudabroker")
 config = get_config()
-store = BrokerStore(stats_limit=config.stats_limit)
+store = BrokerStore(stats_limit=config.stats_limit, tombstone_horizon=config.cancellation_horizon, tombstone_limit=config.cancellation_limit)
 policy = Policy(store, config)
 sampler = GpuSampler(store, config.sample_interval, config.gpu_sampler)
 
@@ -38,8 +38,8 @@ class AcquireRequest(RegisterRequest):
 
 
 class AcquireResponse(BaseModel):
-    lease_id: str
-    status: Literal["granted", "queued"]
+    lease_id: str | None
+    status: Literal["granted", "queued", "cancelled"]
     evicted: list[str] = []
 
 
@@ -56,6 +56,11 @@ class HeartbeatResponse(BaseModel):
 
 class ReleaseRequest(BaseModel):
     lease_id: str
+class CancelRequest(BaseModel):
+    model_id: str = Field(min_length=1)
+    client_id: str = Field(min_length=1)
+    worker_id: str | None
+    request_id: str = Field(min_length=1)
 
 
 async def maint_loop() -> None:
@@ -98,16 +103,29 @@ async def acquire(req: AcquireRequest):
     store.ensure_model(req.model_id, req.client_id, req.vram_mb, req.gpu_priority, req.cpu_capable, req.ttl_seconds)
     deadline = time.time() + max(0.0, req.wait_seconds)
     result = policy.acquire(req.model_id, req.client_id, req.worker_id, req.request_id)
+    if result.status == "cancelled":
+        return AcquireResponse(lease_id=None, status="cancelled")
     if result.status == "granted":
         return AcquireResponse(lease_id=result.lease.lease_id, status="granted", evicted=result.evicted)
     lease = result.lease
     while time.time() < deadline:
         await asyncio.sleep(0.25)
         policy.try_promote_queue()
-        current = store.leases.get(lease.lease_id)
-        if current and current.status == "active":
-            return AcquireResponse(lease_id=lease.lease_id, status="granted", evicted=result.evicted)
+        with store.lock:
+            store.prune_tombstones()
+            key = (req.model_id, req.client_id, req.worker_id, req.request_id)
+            if req.request_id and key in store.tombstones:
+                return AcquireResponse(lease_id=None, status="cancelled")
+            current = store.leases.get(lease.lease_id)
+            if current and current.status == "active":
+                return AcquireResponse(lease_id=lease.lease_id, status="granted", evicted=result.evicted)
     return AcquireResponse(lease_id=lease.lease_id, status="queued", evicted=result.evicted)
+@app.post("/v1/cancel")
+def cancel(req: CancelRequest):
+    outcome = policy.cancel(req.model_id, req.client_id, req.worker_id, req.request_id)
+    if outcome == "unavailable":
+        raise HTTPException(status_code=503, detail="cancellation capacity exhausted")
+    return {"status": outcome}
 
 
 @app.post("/v1/heartbeat", response_model=HeartbeatResponse)

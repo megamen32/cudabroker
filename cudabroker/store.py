@@ -58,13 +58,21 @@ class GpuSnapshot:
 
 
 class BrokerStore:
-    def __init__(self, stats_limit: int = 200):
+    def __init__(self, stats_limit: int = 200, tombstone_horizon: float = 600, tombstone_limit: int = 10000):
         self.lock = RLock()
         self.models: dict[str, ModelInfo] = {}
         self.leases: dict[str, Lease] = {}
         self.stats: dict[str, Deque[float]] = {}
         self.gpu = GpuSnapshot()
         self.stats_limit = stats_limit
+        if tombstone_horizon <= 0 or tombstone_limit <= 0:
+            raise ValueError("cancellation horizon and limit must be positive")
+        self.tombstone_horizon = tombstone_horizon
+        self.tombstone_limit = tombstone_limit
+        self.tombstones: dict[tuple, tuple[float, str]] = {}
+    def prune_tombstones(self) -> None:
+        now = time.time()
+        self.tombstones = {key: value for key, value in self.tombstones.items() if value[0] > now}
 
     def register(self, model: ModelInfo) -> ModelInfo:
         with self.lock:
