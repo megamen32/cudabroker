@@ -139,3 +139,13 @@ def test_http_cancel_and_late_acquire(monkeypatch):
     result = client.post("/v1/acquire", json={**identity, "wait_seconds": 0})
     assert result.status_code == 200
     assert result.json()["status"] == "cancelled"
+
+
+def test_active_heartbeat_prevents_cancel_even_with_idle_state(monkeypatch):
+    import cudabroker.server as server
+    store, policy = setup_policy()
+    monkeypatch.setattr(server, "store", store)
+    lease = policy.acquire("model", "client", "w", "active").lease
+    server.heartbeat(server.HeartbeatRequest(lease_id=lease.lease_id, active=True, state="loaded_idle"))
+    assert policy.cancel("model", "client", "w", "active") == "running"
+    assert lease.status == "active"

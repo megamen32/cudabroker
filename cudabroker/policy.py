@@ -110,7 +110,7 @@ class Policy:
             if previous is None and len(self.store.tombstones) >= self.store.tombstone_limit:
                 return "unavailable"
             lease = self.store.find_request_lease(*key)
-            if lease and lease.state == "inference_active":
+            if lease and (lease.state == "inference_active" or lease.heartbeat_active):
                 outcome = "running"
             elif lease:
                 self.store.release(lease.lease_id)

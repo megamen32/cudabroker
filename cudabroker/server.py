@@ -144,6 +144,7 @@ def heartbeat(req: HeartbeatRequest):
             return HeartbeatResponse(status=lease.status)
         if lease.status == "queued":
             return HeartbeatResponse(status="queued")
+        lease.heartbeat_active = req.active
         if req.state is not None:
             lease.state = req.state
         elif req.active:

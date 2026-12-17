@@ -46,6 +46,7 @@ class Lease:
     created_at: float = field(default_factory=time.time)
     last_heartbeat: float = field(default_factory=time.time)
     last_active: float = field(default_factory=time.time)
+    heartbeat_active: bool = False
     last_vram_sample: float | None = None
     queue_skips: int = 0
 
