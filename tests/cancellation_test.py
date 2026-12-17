@@ -229,6 +229,7 @@ def test_managed_cancel_after_grant_does_not_load(monkeypatch):
             return AcquisitionOutcome('granted', Lease())
         def cancel(self):
             Lease().release()
+            return AcquisitionOutcome('cancelled')
     model = ManagedModel('model', loader=lambda: (_ for _ in ()).throw(AssertionError('loaded')))
     import pytest
     with pytest.raises(RuntimeError, match='cancel'):
@@ -252,3 +253,18 @@ def test_unconfirmed_release_retains_lease_and_is_unknown(failure):
     outcome = acquisition.acquire()
     assert outcome.status == 'unknown'
     assert outcome.lease is not None
+
+
+def test_managed_unknown_exposes_retained_lease_without_loading():
+    from cudabroker_client.managed import ManagedModel, AcquisitionError
+    from cudabroker_client.lease import AcquisitionOutcome
+    lease = object()
+    class Acquisition:
+        def acquire(self):
+            return AcquisitionOutcome('unknown', lease)
+    model = ManagedModel('model', loader=lambda: pytest.fail('must not load'))
+    with pytest.raises(AcquisitionError) as error:
+        model.acquire(cancellation=Event(), acquisition=Acquisition())
+    assert error.value.outcome.status == 'unknown'
+    assert error.value.outcome.lease is lease
+    assert model.model is None

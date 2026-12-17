@@ -16,6 +16,12 @@ log = logging.getLogger(__name__)
 LOST_LEASE_STATUSES = {"evicted", "unknown", "dead", "released"}
 
 
+class AcquisitionError(RuntimeError):
+    def __init__(self, outcome):
+        super().__init__(f"acquisition {outcome.status}")
+        self.outcome = outcome
+
+
 class ManagedModel(Generic[T]):
     def __init__(self, model_id: str, loader: Callable[[], T], vram_mb: float | None = None,
                  gpu_priority: int = 0, cpu_capable: bool = False, ttl_seconds: float = 600,
@@ -72,12 +78,11 @@ class ManagedModel(Generic[T]):
                     self.ttl_seconds, self.client_id, worker_id=self.worker_id)
                 outcome = acquisition.acquire()
                 if outcome.status != "granted" or outcome.lease is None:
-                    raise RuntimeError(f"acquisition {outcome.status} for {self.model_id}")
+                    raise AcquisitionError(outcome)
                 if cancellation.is_set():
-                    acquisition.cancel()
-                    raise RuntimeError(f"acquisition cancelled for {self.model_id}")
+                    raise AcquisitionError(acquisition.cancel())
                 if hasattr(acquisition, 'claim') and not acquisition.claim():
-                    raise RuntimeError(f"acquisition cancelled for {self.model_id}")
+                    raise AcquisitionError(acquisition.cancel())
                 @contextmanager
                 def granted_lease():
                     try:
