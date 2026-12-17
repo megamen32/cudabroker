@@ -1,5 +1,6 @@
 import time
 from threading import Event, Thread
+import pytest
 
 from cudabroker.config import BrokerConfig
 from cudabroker.policy import Policy
@@ -89,12 +90,14 @@ def test_client_cancel_after_grant():
         calls = []
         def post(self, path, payload):
             self.calls.append(path)
+            if path == '/v1/release':
+                return TransportResponse(True, {'ok': True})
             return TransportResponse(True, {"status": "cancelled"} if path == "/v1/cancel" else {"status": "granted", "lease_id": "x"})
     transport = Transport()
     acquisition = CancellableAcquisition("model", transport=transport)
     assert acquisition.acquire().status == "granted"
     assert acquisition.cancel().status == "cancelled"
-    assert transport.calls == ["/v1/acquire", "/v1/cancel"]
+    assert transport.calls == ["/v1/acquire", "/v1/cancel", "/v1/release"]
 
 
 def test_client_unknown_cancel_is_not_cancelled():
@@ -114,11 +117,11 @@ def test_client_exception_cancel_is_unknown():
     assert acquisition.cancel().status == "unknown"
 
 
-def test_client_not_found_is_not_proof_of_cancelled_work():
+def test_client_not_found_records_a_tombstone():
     class Transport:
         def post(self, path, payload):
             return TransportResponse(True, {"status": "not_found"})
-    assert CancellableAcquisition("model", transport=Transport()).cancel().status == "unknown"
+    assert CancellableAcquisition("model", transport=Transport()).cancel().status == "cancelled"
 
 
 def test_late_acquire_refusal_does_not_prove_past_work_stopped():
@@ -135,6 +138,8 @@ def test_client_cancel_during_inflight_grant():
             if path == "/v1/cancel":
                 finish.set()
                 return TransportResponse(True, {"status": "cancelled"})
+            if path == '/v1/release':
+                return TransportResponse(True, {'ok': True})
             entered.set()
             assert finish.wait(2)
             return TransportResponse(True, {"status": "granted", "lease_id": "x"})
@@ -190,3 +195,60 @@ def test_client_cancellation_releases_real_broker_lease(monkeypatch):
     assert store.leases[result.lease.lease_id].status == "active"
     assert acquisition.cancel().status == "cancelled"
     assert store.leases[result.lease.lease_id].status == "released"
+
+
+def test_inflight_grant_is_returned_and_released_even_when_cancel_says_running():
+    calls = []
+    class Transport:
+        def post(self, path, payload):
+            calls.append(path)
+            if path == '/v1/acquire':
+                acquisition.cancel()
+                return TransportResponse(True, {'status': 'granted', 'lease_id': 'race'})
+            if path == '/v1/release':
+                return TransportResponse(True, {'ok': True})
+            return TransportResponse(True, {'status': 'running'})
+    acquisition = CancellableAcquisition('model', transport=Transport())
+    result = acquisition.acquire()
+    assert result.status == 'cancelled'
+    assert result.lease is not None
+    assert '/v1/release' in calls
+
+
+def test_managed_cancel_after_grant_does_not_load(monkeypatch):
+    from cudabroker_client.managed import ManagedModel
+    from cudabroker_client.lease import AcquisitionOutcome
+    cancelled = Event()
+    released = []
+    class Lease:
+        local_mode = False
+        def release(self): released.append(True)
+    class Acquisition:
+        def acquire(self):
+            cancelled.set()
+            return AcquisitionOutcome('granted', Lease())
+        def cancel(self):
+            Lease().release()
+    model = ManagedModel('model', loader=lambda: (_ for _ in ()).throw(AssertionError('loaded')))
+    import pytest
+    with pytest.raises(RuntimeError, match='cancel'):
+        model.acquire(cancellation=cancelled, acquisition=Acquisition())
+    assert released == [True]
+
+
+@pytest.mark.parametrize('failure', ['failed', 'timeout', 'server_error'])
+def test_unconfirmed_release_retains_lease_and_is_unknown(failure):
+    class Transport:
+        def post(self, path, payload):
+            if path == '/v1/acquire':
+                acquisition.cancel()
+                return TransportResponse(True, {'status': 'granted', 'lease_id': 'race'})
+            if path == '/v1/cancel':
+                return TransportResponse(True, {'status': 'running'})
+            if failure == 'timeout':
+                raise TimeoutError()
+            return TransportResponse(failure != 'server_error', {'ok': False})
+    acquisition = CancellableAcquisition('model', transport=Transport())
+    outcome = acquisition.acquire()
+    assert outcome.status == 'unknown'
+    assert outcome.lease is not None

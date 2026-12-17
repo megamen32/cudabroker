@@ -66,6 +66,16 @@ class CancellableAcquisition:
         self._done = Event()
         self._lock = Lock()
         self._outcome = AcquisitionOutcome("unknown")
+        self._lease = None
+        self._claimed = False
+
+    @staticmethod
+    def _release_confirmed(lease: LeaseHandle) -> bool:
+        try:
+            response = lease.transport.post("/v1/release", {"lease_id": lease.lease_id})
+            return response.ok and not response.local_mode and response.data.get("ok") is True
+        except Exception:
+            return False
 
     def cancel(self) -> AcquisitionOutcome:
         with self._lock:
@@ -74,15 +84,24 @@ class CancellableAcquisition:
             else:
                 self.cancelled.set()
                 first = True
+            claimed = self._claimed
         if first:
             try:
-                identity = {key: self.payload[key] for key in ("model_id", "client_id", "worker_id", "request_id")}
-                response = self.transport.post("/v1/cancel", identity)
-                status = response.data.get("status") if response.ok and not response.local_mode else None
-                self._outcome = AcquisitionOutcome("cancelled" if status == "cancelled" else "running" if status == "running" else "unknown")
+                if claimed:
+                    self._outcome = AcquisitionOutcome("running")
+                else:
+                    identity = {key: self.payload[key] for key in ("model_id", "client_id", "worker_id", "request_id")}
+                    response = self.transport.post("/v1/cancel", identity)
+                    status = response.data.get("status") if response.ok and not response.local_mode else None
+                    self._outcome = AcquisitionOutcome("cancelled" if status in {"cancelled", "not_found"} else "running" if status == "running" else "unknown")
             except Exception:
                 self._outcome = AcquisitionOutcome("unknown")
             finally:
+                with self._lock:
+                    lease = self._lease if not self._claimed else None
+                    self._lease = None
+                if lease is not None:
+                    self._outcome = AcquisitionOutcome("cancelled" if self._release_confirmed(lease) else "unknown", lease)
                 self._done.set()
         else:
             self._done.wait()
@@ -91,6 +110,16 @@ class CancellableAcquisition:
     def acquire(self) -> AcquisitionOutcome:
         while not self.cancelled.is_set():
             response = self.transport.post("/v1/acquire", self.payload)
+            if response.ok and not response.local_mode and response.data.get("status") == "granted":
+                lease = LeaseHandle(response.data["lease_id"], self.transport)
+                with self._lock:
+                    cancelled = self.cancelled.is_set()
+                    if not cancelled:
+                        self._lease = lease
+                if cancelled:
+                    self._done.wait()
+                    return AcquisitionOutcome("cancelled" if self._release_confirmed(lease) else "unknown", lease)
+                return AcquisitionOutcome("granted", lease)
             if self.cancelled.is_set():
                 break
             if not response.ok or response.local_mode:
@@ -98,13 +127,19 @@ class CancellableAcquisition:
             status = response.data.get("status")
             if status == "cancelled":
                 return AcquisitionOutcome("unknown")
-            if status == "granted":
-                return AcquisitionOutcome("granted", LeaseHandle(response.data["lease_id"], self.transport))
             if status != "queued":
                 return AcquisitionOutcome("unknown")
             self.cancelled.wait(self.retry_interval)
         self._done.wait()
         return self._outcome
+
+    def claim(self) -> bool:
+        """Transfer the grant to the model before loading starts."""
+        with self._lock:
+            if self.cancelled.is_set() or self._lease is None:
+                return False
+            self._claimed = True
+            return True
 
 
 @dataclass

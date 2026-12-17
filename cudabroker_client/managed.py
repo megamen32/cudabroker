@@ -8,7 +8,7 @@ from contextlib import contextmanager
 from typing import Callable, Generic, Iterator, TypeVar
 
 from .config import ClientConfig
-from .lease import LeaseHandle, gpu_lease
+from .lease import CancellableAcquisition, LeaseHandle, gpu_lease
 from .sampler import memory_allocated_mb
 
 T = TypeVar("T")
@@ -46,23 +46,51 @@ class ManagedModel(Generic[T]):
     def __exit__(self, exc_type, exc, tb) -> None:
         self.release()
 
-    def acquire(self) -> T:
+    def acquire(self, cancellation=None, acquisition=None) -> T:
         with self._lock:
+            if cancellation is not None and cancellation.is_set():
+                raise RuntimeError(f"acquisition cancelled for {self.model_id}")
             if self.model is not None and self.current_device == "cuda":
                 status = self.touch(active=True)
                 if status in LOST_LEASE_STATUSES:
                     raise RuntimeError(f"GPU lease lost before inference for {self.model_id}: {status}")
                 return self.model
-            self._cm = gpu_lease(
-                self.model_id,
-                self.vram_mb,
-                self.gpu_priority,
-                self.cpu_capable,
-                self.ttl_seconds,
-                self.client_id,
-                worker_id=self.worker_id,
-            )
-            self.lease = self._cm.__enter__()
+            if cancellation is None:
+                self._cm = gpu_lease(
+                    self.model_id,
+                    self.vram_mb,
+                    self.gpu_priority,
+                    self.cpu_capable,
+                    self.ttl_seconds,
+                    self.client_id,
+                    worker_id=self.worker_id,
+                )
+                self.lease = self._cm.__enter__()
+            else:
+                acquisition = acquisition or CancellableAcquisition(
+                    self.model_id, self.vram_mb, self.gpu_priority, self.cpu_capable,
+                    self.ttl_seconds, self.client_id, worker_id=self.worker_id)
+                outcome = acquisition.acquire()
+                if outcome.status != "granted" or outcome.lease is None:
+                    raise RuntimeError(f"acquisition {outcome.status} for {self.model_id}")
+                if cancellation.is_set():
+                    acquisition.cancel()
+                    raise RuntimeError(f"acquisition cancelled for {self.model_id}")
+                if hasattr(acquisition, 'claim') and not acquisition.claim():
+                    raise RuntimeError(f"acquisition cancelled for {self.model_id}")
+                @contextmanager
+                def granted_lease():
+                    try:
+                        yield outcome.lease
+                    finally:
+                        outcome.lease.release()
+                self._cm = granted_lease()
+                self.lease = self._cm.__enter__()
+                if cancellation.is_set():
+                    self._cm.__exit__(None, None, None)
+                    self._cm = None
+                    self.lease = None
+                    raise RuntimeError(f"acquisition cancelled for {self.model_id}")
             if self.lease.local_mode:
                 cm = self._cm
                 self.lease = None
