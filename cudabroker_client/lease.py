@@ -97,7 +97,7 @@ class CancellableAcquisition:
                 return AcquisitionOutcome("unknown")
             status = response.data.get("status")
             if status == "cancelled":
-                return AcquisitionOutcome("cancelled")
+                return AcquisitionOutcome("unknown")
             if status == "granted":
                 return AcquisitionOutcome("granted", LeaseHandle(response.data["lease_id"], self.transport))
             if status != "queued":

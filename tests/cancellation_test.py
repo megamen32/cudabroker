@@ -121,6 +121,13 @@ def test_client_not_found_is_not_proof_of_cancelled_work():
     assert CancellableAcquisition("model", transport=Transport()).cancel().status == "unknown"
 
 
+def test_late_acquire_refusal_does_not_prove_past_work_stopped():
+    class Transport:
+        def post(self, path, payload):
+            return TransportResponse(True, {"status": "cancelled"})
+    assert CancellableAcquisition("model", transport=Transport()).acquire().status == "unknown"
+
+
 def test_client_cancel_during_inflight_grant():
     entered, finish = Event(), Event()
     class Transport:
