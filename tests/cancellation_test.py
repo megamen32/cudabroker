@@ -37,6 +37,14 @@ def test_cancel_grant_and_refuse_running():
     assert policy.acquire("model", "client", "w", "two").status == "cancelled"
 
 
+def test_cancel_loaded_idle():
+    store, policy = setup_policy()
+    lease = policy.acquire("model", "client", "w", "idle").lease
+    lease.state = "loaded_idle"
+    assert policy.cancel("model", "client", "w", "idle") == "cancelled"
+    assert lease.status == "released"
+
+
 def test_cancel_missing_and_expiry(monkeypatch):
     store, policy = setup_policy()
     now = time.time()
@@ -149,3 +157,22 @@ def test_active_heartbeat_prevents_cancel_even_with_idle_state(monkeypatch):
     server.heartbeat(server.HeartbeatRequest(lease_id=lease.lease_id, active=True, state="loaded_idle"))
     assert policy.cancel("model", "client", "w", "active") == "running"
     assert lease.status == "active"
+
+
+def test_client_cancellation_releases_real_broker_lease(monkeypatch):
+    from fastapi.testclient import TestClient
+    import cudabroker.server as server
+    store, policy = setup_policy()
+    monkeypatch.setattr(server, "store", store)
+    monkeypatch.setattr(server, "policy", policy)
+    client = TestClient(server.app)
+    class Transport:
+        def post(self, path, payload):
+            response = client.post(path, json=payload)
+            return TransportResponse(response.is_success, response.json())
+    acquisition = CancellableAcquisition("model", client_id="client", worker_id="w", request_id="live", transport=Transport())
+    result = acquisition.acquire()
+    assert result.status == "granted"
+    assert store.leases[result.lease.lease_id].status == "active"
+    assert acquisition.cancel().status == "cancelled"
+    assert store.leases[result.lease.lease_id].status == "released"
