@@ -79,7 +79,7 @@ class CancellableAcquisition:
                 identity = {key: self.payload[key] for key in ("model_id", "client_id", "worker_id", "request_id")}
                 response = self.transport.post("/v1/cancel", identity)
                 status = response.data.get("status") if response.ok and not response.local_mode else None
-                self._outcome = AcquisitionOutcome("cancelled" if status in {"cancelled", "not_found"} else "running" if status == "running" else "unknown")
+                self._outcome = AcquisitionOutcome("cancelled" if status == "cancelled" else "running" if status == "running" else "unknown")
             except Exception:
                 self._outcome = AcquisitionOutcome("unknown")
             finally:

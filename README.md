@@ -51,7 +51,8 @@ A typical lifecycle:
 identity. Run `acquisition.acquire()` in the worker and call
 `acquisition.cancel()` from the request cancellation path. Both return an
 `AcquisitionOutcome`: `granted` carries `.lease`; `cancelled`, `running`, and
-`unknown` do not. `unknown` is not proof of cancellation. A caller must check
+`unknown` do not. `unknown` includes `not_found` and is not proof that earlier
+work was cancelled. A caller must check
 `acquisition.cancelled.is_set()` before loading or starting inference and
 coordinate that transition with its cancellation handler. `cancel()` sends an
 identity cancellation even after a grant; it never assumes a lost response means
