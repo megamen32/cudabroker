@@ -65,10 +65,10 @@ class ManagedModel(Generic[T]):
             if cancellation is not None and cancellation.is_set():
                 raise RuntimeError(f"acquisition cancelled for {self.model_id}")
             if self.model is not None and self.current_device == "cuda":
-                status = self.touch(active=True)
-                if status in LOST_LEASE_STATUSES:
-                    raise RuntimeError(f"GPU lease lost before inference for {self.model_id}: {status}")
-                return self.model
+                if self.touch(active=True) not in LOST_LEASE_STATUSES:
+                    return self.model
+                # The broker had taken the idle model back, and touch() has just
+                # unloaded it. That is routine: load it again under a new lease.
             if cancellation is None:
                 self._cm = gpu_lease(
                     self.model_id,
