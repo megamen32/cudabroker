@@ -142,3 +142,32 @@ async def test_async_lease_survives_a_load_longer_than_the_broker_timeout(monkey
     assert lease.lease.status == "active"
     assert lease.states.count("loading") > 3
     await entry.release()
+
+
+def test_a_model_evicted_while_idle_is_loaded_again(monkeypatch):
+    leases = [Lease(), Lease()]
+    grants = iter(leases)
+    monkeypatch.setattr(sync_module, "gpu_lease", lambda *a, **k: Grant(next(grants)))
+    monkeypatch.setattr(sync_module.ManagedModel, "_start_heartbeat", lambda self: None)
+    loads = []
+    entry = sync_module.ManagedModel("m", lambda: loads.append(1) or f"model {len(loads)}", vram_mb=1)
+    assert entry.acquire() == "model 1"
+    leases[0].lease.status = "evicted"
+    assert entry.acquire() == "model 2"
+    assert entry.lease is leases[1]
+    entry.release()
+
+
+@pytest.mark.asyncio
+async def test_async_model_evicted_while_idle_is_loaded_again(monkeypatch):
+    leases = [AsyncLease(), AsyncLease()]
+    grants = iter(leases)
+    monkeypatch.setattr(async_module, "gpu_lease_async", lambda *a, **k: Grant(next(grants)))
+    monkeypatch.setattr(async_module.AsyncManagedModel, "_start_heartbeat", lambda self: None)
+    loads = []
+    entry = async_module.AsyncManagedModel("m", lambda: loads.append(1) or f"model {len(loads)}", vram_mb=1)
+    assert await entry.acquire() == "model 1"
+    leases[0].lease.status = "evicted"
+    assert await entry.acquire() == "model 2"
+    assert entry.lease is leases[1]
+    await entry.release()

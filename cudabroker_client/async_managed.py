@@ -58,6 +58,19 @@ class AsyncManagedModel(Generic[T]):
         await self.release()
 
     async def acquire(self) -> T:
+        # The broker may have taken an idle model back. That is routine: unload it
+        # and load it again under a new lease.
+        async with self._lock:
+            evicted = False
+            if self.model is not None and self.current_device == "cuda":
+                if await self._touch_locked(active=True) not in LOST_LEASE_STATUSES:
+                    return self.model
+                evicted = True
+        if evicted:
+            await self._evict_to_cpu()
+        return await self._load()
+
+    async def _load(self) -> T:
         lost_status: str | None = None
         lost_phase = "while loading"
         async with self._lock:
