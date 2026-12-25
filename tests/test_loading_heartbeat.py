@@ -87,6 +87,15 @@ def test_lease_survives_a_load_longer_than_the_broker_timeout(monkeypatch):
     entry.release()
 
 
+def test_lease_survives_a_slow_first_memory_sample(monkeypatch):
+    lease = Lease()
+    monkeypatch.setattr(sync_module, "gpu_lease", lambda *a, **k: Grant(lease))
+    monkeypatch.setattr(sync_module, "memory_allocated_mb", lambda: time.sleep(LOAD))
+    entry = sync_module.ManagedModel("m", lambda: "model", vram_mb=1)
+    assert entry.acquire() == "model"
+    entry.release()
+
+
 def test_failed_load_stops_the_loading_heartbeat(monkeypatch):
     lease = Lease()
     monkeypatch.setattr(sync_module, "gpu_lease", lambda *a, **k: Grant(lease))

@@ -117,10 +117,11 @@ class ManagedModel(Generic[T]):
                 self.current_device = "cpu"
                 return self.model
             self.lease.touch(active=False, state="loading")
-            before = memory_allocated_mb()
             with self._loading_heartbeat():
+                # The first memory sample imports torch, slow from a cold disk.
+                before = memory_allocated_mb()
                 self.model = self.loader()
-            after = memory_allocated_mb()
+                after = memory_allocated_mb()
             sample = (after - before) if before is not None and after is not None and after >= before else self.vram_mb
             self.current_device = "cuda"
             # Keep the newly granted lease protected while the caller moves

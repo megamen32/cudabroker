@@ -92,9 +92,9 @@ class AsyncManagedModel(Generic[T]):
                     self.current_device = "cpu"
                     return self.model
                 await self.lease.touch(active=False, state="loading")
-                before = memory_allocated_mb()
                 beat = asyncio.create_task(self._loading_heartbeat(self.lease))
                 try:
+                    before = memory_allocated_mb()
                     self.model = await _maybe_await(self.loader())
                 finally:
                     beat.cancel()
