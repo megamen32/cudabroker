@@ -30,13 +30,24 @@ class BrokerTransport:
     def _warn(self, exc: Exception) -> None:
         now = time.time()
         if now - self._last_warning > 60:
-            log.warning("cudabroker unavailable, switching to local_mode: %s", exc)
+            if self.config.unix_socket:
+                log.warning("scoped cudabroker socket unavailable; refusing fallback: %s", exc)
+            else:
+                log.warning("cudabroker unavailable, switching to local_mode: %s", exc)
             self._last_warning = now
 
     def post(self, path: str, payload: dict[str, Any]) -> TransportResponse:
         try:
-            with httpx.Client(timeout=self.config.timeout) as client:
-                r = client.post(self.config.url.rstrip("/") + path, json=payload)
+            options = {}
+            url = self.config.url
+            if self.config.unix_socket:
+                # HTTP is framed over this exact Unix socket; never use a TCP
+                # URL, inherited proxy or retry route in this transport mode.
+                options = {"transport": httpx.HTTPTransport(uds=self.config.unix_socket),
+                           "trust_env": False}
+                url = "http://localhost"
+            with httpx.Client(timeout=self.config.timeout, **options) as client:
+                r = client.post(url.rstrip("/") + path, json=payload)
                 r.raise_for_status()
                 self.local_mode = False
                 return TransportResponse(True, r.json(), False)
@@ -57,13 +68,22 @@ class AsyncBrokerTransport:
     def _warn(self, exc: Exception) -> None:
         now = time.time()
         if now - self._last_warning > 60:
-            log.warning("cudabroker unavailable, switching to local_mode: %s", exc)
+            if self.config.unix_socket:
+                log.warning("scoped cudabroker socket unavailable; refusing fallback: %s", exc)
+            else:
+                log.warning("cudabroker unavailable, switching to local_mode: %s", exc)
             self._last_warning = now
 
     async def post(self, path: str, payload: dict[str, Any]) -> TransportResponse:
         try:
-            async with httpx.AsyncClient(timeout=self.config.timeout) as client:
-                r = await client.post(self.config.url.rstrip("/") + path, json=payload)
+            options = {}
+            url = self.config.url
+            if self.config.unix_socket:
+                options = {"transport": httpx.AsyncHTTPTransport(uds=self.config.unix_socket),
+                           "trust_env": False}
+                url = "http://localhost"
+            async with httpx.AsyncClient(timeout=self.config.timeout, **options) as client:
+                r = await client.post(url.rstrip("/") + path, json=payload)
                 r.raise_for_status()
                 self.local_mode = False
                 return TransportResponse(True, r.json(), False)
