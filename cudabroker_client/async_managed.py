@@ -16,6 +16,7 @@ T = TypeVar("T")
 MaybeAwaitable = T | Awaitable[T]
 log = logging.getLogger(__name__)
 LOST_LEASE_STATUSES = {"evicted", "unknown", "dead", "released"}
+LOADING_HEARTBEAT_FLOOR = 1.0
 
 
 async def _maybe_await(value: MaybeAwaitable[T]) -> T:
@@ -91,8 +92,13 @@ class AsyncManagedModel(Generic[T]):
                     self.current_device = "cpu"
                     return self.model
                 await self.lease.touch(active=False, state="loading")
-                before = memory_allocated_mb()
-                self.model = await _maybe_await(self.loader())
+                beat = asyncio.create_task(self._loading_heartbeat(self.lease))
+                try:
+                    before = memory_allocated_mb()
+                    self.model = await _maybe_await(self.loader())
+                finally:
+                    beat.cancel()
+                    await asyncio.gather(beat, return_exceptions=True)
                 after = memory_allocated_mb()
                 sample = (after - before) if before is not None and after is not None and after >= before else self.vram_mb
                 self.current_device = "cuda"
@@ -108,6 +114,23 @@ class AsyncManagedModel(Generic[T]):
             await self._evict_to_cpu()
             raise RuntimeError(f"GPU lease lost {lost_phase} {self.model_id}: {lost_status}")
         raise RuntimeError(f"model {self.model_id} could not be acquired")
+
+    async def _loading_heartbeat(self, lease) -> None:
+        """Keep the granted lease alive while an awaitable loader runs.
+
+        A loader that blocks the event loop blocks this too; run it in a thread.
+        """
+        try:
+            interval = max(LOADING_HEARTBEAT_FLOOR, float(ClientConfig().heartbeat_interval))
+        except Exception:
+            interval = 5.0
+        while True:
+            await asyncio.sleep(interval)
+            try:
+                if await lease.touch(active=False, state="loading") in LOST_LEASE_STATUSES:
+                    return
+            except Exception as e:
+                log.warning("cudabroker loading heartbeat failed for %s: %s", self.model_id, e)
 
     def _start_heartbeat(self) -> None:
         if self._task and not self._task.done():

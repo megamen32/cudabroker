@@ -14,6 +14,14 @@ from .sampler import memory_allocated_mb
 T = TypeVar("T")
 log = logging.getLogger(__name__)
 LOST_LEASE_STATUSES = {"evicted", "unknown", "dead", "released"}
+LOADING_HEARTBEAT_FLOOR = 1.0
+
+
+def loading_heartbeat_interval() -> float:
+    try:
+        return max(LOADING_HEARTBEAT_FLOOR, float(ClientConfig().heartbeat_interval))
+    except Exception:
+        return 5.0
 
 
 class AcquisitionError(RuntimeError):
@@ -109,9 +117,11 @@ class ManagedModel(Generic[T]):
                 self.current_device = "cpu"
                 return self.model
             self.lease.touch(active=False, state="loading")
-            before = memory_allocated_mb()
-            self.model = self.loader()
-            after = memory_allocated_mb()
+            with self._loading_heartbeat():
+                # The first memory sample imports torch, slow from a cold disk.
+                before = memory_allocated_mb()
+                self.model = self.loader()
+                after = memory_allocated_mb()
             sample = (after - before) if before is not None and after is not None and after >= before else self.vram_mb
             self.current_device = "cuda"
             # Keep the newly granted lease protected while the caller moves
@@ -122,6 +132,35 @@ class ManagedModel(Generic[T]):
                 raise RuntimeError(f"GPU lease lost while loading {self.model_id}: {status}")
             self._start_heartbeat()
             return self.model
+
+    @contextmanager
+    def _loading_heartbeat(self) -> Iterator[None]:
+        """Keep the granted lease alive for as long as the loader runs.
+
+        The broker drops a lease after a silent CUDABROKER_LEASE_TIMEOUT, and a
+        cold model easily loads longer than that. acquire() holds self._lock,
+        so this thread talks to the lease directly. It ends before the caller
+        reports the model as active.
+        """
+        lease = self.lease
+        stop = threading.Event()
+        interval = loading_heartbeat_interval()
+
+        def beat() -> None:
+            while not stop.wait(interval):
+                try:
+                    if lease.touch(active=False, state="loading") in LOST_LEASE_STATUSES:
+                        return
+                except Exception as e:
+                    log.warning("cudabroker loading heartbeat failed for %s: %s", self.model_id, e)
+
+        thread = threading.Thread(target=beat, name=f"cudabroker-loading-{self.model_id}", daemon=True)
+        thread.start()
+        try:
+            yield
+        finally:
+            stop.set()
+            thread.join()
 
     def _start_heartbeat(self) -> None:
         if self._thread and self._thread.is_alive():
