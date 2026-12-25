@@ -6,6 +6,7 @@ module does not provision ACLs, start a public listener, or run by default.
 """
 from __future__ import annotations
 
+import argparse
 from contextlib import contextmanager
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler
@@ -14,9 +15,11 @@ import math
 import os
 from pathlib import Path
 import re
+import signal
 import socketserver
 import stat
-from threading import RLock
+import sys
+from threading import Event, RLock
 from typing import Callable
 from uuid import UUID, uuid5
 
@@ -248,14 +251,7 @@ class LoopbackBroker:
             return response.json()
 
 
-@contextmanager
-def serve_socket(directory: Path, scoped: ScopedGigaAM):
-    """Create only the socket in a preallocated private directory.
-
-    Caller must stop serving before context exit. Closing the socket never
-    releases a possibly running GPU job; the supervisor reconciles unknown
-    leases with the host broker after confirmed worker shutdown.
-    """
+def _private_directory(directory: Path) -> Path:
     directory = Path(directory)
     try:
         info = directory.lstat()
@@ -268,6 +264,18 @@ def serve_socket(directory: Path, scoped: ScopedGigaAM):
         private = False
     if not private:
         raise ScopeError(403, "a preallocated private socket directory is required")
+    return directory
+
+
+@contextmanager
+def serve_socket(directory: Path, scoped: ScopedGigaAM):
+    """Create only the socket in a preallocated private directory.
+
+    Caller must stop serving before context exit. Closing the socket never
+    releases a possibly running GPU job; the supervisor reconciles unknown
+    leases with the host broker after confirmed worker shutdown.
+    """
+    directory = _private_directory(directory)
     path = directory / "gigaam.sock"
     if os.path.lexists(path):
         raise ScopeError(409, "socket path already exists")
@@ -339,3 +347,60 @@ def serve_socket(directory: Path, scoped: ScopedGigaAM):
                 path.unlink()
         except FileNotFoundError:
             pass
+
+
+def _mark_generation(directory: Path, profile: UUID) -> None:
+    """One-shot supervisor generation. Never remove automatically on exit."""
+    marker = directory / "generation"
+    try:
+        fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    except FileExistsError:
+        raise ScopeError(409, "socket generation already used; reconcile and allocate a new directory") from None
+    with os.fdopen(fd, "w", encoding="ascii") as handle:
+        handle.write(str(profile) + "\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+    dir_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
+def main(argv=None) -> int:
+    """Explicit host-side foreground process for one allocated job profile."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--private-dir", type=Path, required=True)
+    parser.add_argument("--profile-id", type=UUID, required=True)
+    parser.add_argument("--broker-port", type=int, required=True)
+    args = parser.parse_args(argv)
+    try:
+        directory = _private_directory(args.private_dir)
+        if os.path.lexists(directory / "gigaam.sock"):
+            raise ScopeError(409, "socket path already exists")
+        broker = LoopbackBroker(args.broker_port)
+        _mark_generation(directory, args.profile_id)
+        scope = ScopedGigaAM(args.profile_id, broker)
+        stop = Event()
+        def request_stop(_number, _frame):
+            stop.set()
+        handlers = {signum: signal.signal(signum, request_stop)
+                    for signum in (signal.SIGINT, signal.SIGTERM)}
+        try:
+            with serve_socket(directory, scope) as server:
+                server.timeout = 0.2
+                while not stop.is_set():
+                    server.handle_request()
+        finally:
+            for signum, previous in handlers.items():
+                signal.signal(signum, previous)
+        # The marker remains even on graceful shutdown; no GPU leases are
+        # released by closing the listener. A runtime must reconcile first.
+        return 0
+    except (OSError, ValueError, ScopeError) as exc:
+        print(f"Scoped GigaAM broker: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

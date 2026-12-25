@@ -258,3 +258,38 @@ def test_oversized_or_duplicate_json_rejected_and_close_does_not_release():
                 thread.join(timeout=3)
     # Closing a socket is not evidence that its worker or GPU model stopped.
     assert [name for name, _ in broker.calls] == ["/v1/acquire"]
+
+
+def test_foreground_entrypoint_refuses_unclean_generation_reuse():
+    import subprocess
+    import sys
+    import time
+
+    with tempfile.TemporaryDirectory(prefix="cb-scope-", dir="/tmp") as tmp:
+        directory = Path(tmp).resolve()
+        # No worker request is sent. An unused port cannot be contacted by
+        # startup/teardown of a scoped listener.
+        args = [sys.executable, "-m", "cudabroker.scoped_gigaam",
+                "--private-dir", str(directory), "--profile-id", str(UUID(int=4)),
+                "--broker-port", "1"]
+        process = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            socket_path = directory / "gigaam.sock"
+            deadline = time.monotonic() + 5
+            while not socket_path.exists() and process.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.025)
+            assert socket_path.exists(), process.communicate(timeout=1)[1]
+            process.terminate()
+            assert process.wait(timeout=4) == 0
+            assert not socket_path.exists()
+            marker = directory / "generation"
+            assert marker.read_text().strip() == str(UUID(int=4))
+            # Even a graceful close does not prove all worker leases were
+            # reconciled. The runtime must allocate a new private generation.
+            result = subprocess.run(args, capture_output=True, timeout=4)
+            assert result.returncode != 0
+            assert b"generation" in result.stderr
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=3)

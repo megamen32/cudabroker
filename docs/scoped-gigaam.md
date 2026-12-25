@@ -6,9 +6,23 @@ broker. The normal broker TCP listener is unchanged. The job itself cannot
 allocate a profile, pick a broker URL or mount another profile's socket.
 
 The supervisor allocates a fresh UUID for the job lifecycle and a private
-directory it owns (0700). It can construct `ScopedGigaAM(profile_uuid,
+directory it owns (0700). An explicitly launched foreground process is:
+
+```sh
+python -m cudabroker.scoped_gigaam \
+  --private-dir <already-authorized-private-directory> \
+  --profile-id <fresh-allocated-job-uuid> \
+  --broker-port <existing-loopback-broker-port>
+```
+
+It may also construct `ScopedGigaAM(profile_uuid,
 LoopbackBroker(existing_port))` and use the `serve_socket(private_dir, scope)`
-context manager. The context supplies an explicitly managed HTTP-over-Unix
+context manager under equivalent supervisor lifecycle protection.
+The foreground process exclusively creates a 0600 generation marker. It keeps
+that marker after clean or unclean termination: an old directory or stale
+socket cannot be silently reused. A fresh UUID and private directory are
+required after trusted reconciliation; never remove stale markers to retry.
+ The context supplies an explicitly managed HTTP-over-Unix
 socket server at `private_dir/gigaam.sock`, mode 0600. It deliberately refuses
 an existing file, a symlinked/non-private directory, or a replacement socket.
 The supervisor controls the serving thread and its shutdown. Mount only the
@@ -18,6 +32,19 @@ transport; the worker config selects its absolute mounted path with
 listener, Docker socket, or new ACL is required or authorized by this module.
 If the existing runtime cannot arrange the private socket mount and identity,
 the deployment remains blocked.
+
+The existing MeshCore JobClass can mount exactly the assigned socket file,
+rather than using host networking. In an already authorized worker generation
+only, its operator-side job config would contain the equivalent of
+`docker_args = ["--mount", "type=bind,source=<this-generation-socket>,target=/run/mesh-gigaam.sock,readonly"]`
+and `env.CUDABROKER_UNIX_SOCKET = "/run/mesh-gigaam.sock"`. The mount is not
+an access-control substitute; the facade enforces the scope. Do not configure
+a shared static socket across slots or successor generations. The supervisor
+must associate the one socket with this exact job instance (including a
+unique fresh UUID for any replacement), and preserve broker reservations
+until terminated/unknown predecessors are reconciled. Static JobClass
+arguments alone do not provide lifecycle supervision.
+
 
 The facade recognizes the worker's `whisper-gigaam-v3` model, maps it to the
 dedicated fixed broker model `mesh-job-gigaam-v3` (not the legacy provider's
