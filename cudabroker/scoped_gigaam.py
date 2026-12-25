@@ -156,6 +156,30 @@ class ScopedGigaAM:
             raise ScopeError(409, "another acquisition is unresolved")
         record.ttl_seconds = payload["ttl_seconds"]
         self._active = request_id
+        if record.phase == "unknown":
+            # A lost response may already have granted a reservation. Broker
+            # idempotency is in-memory, so repeating /acquire after a restart
+            # could create a second reservation despite the same request ID.
+            raise ScopeError(503, "broker outcome unresolved")
+        if record.phase in {"queued", "granted"}:
+            # Poll a known existing lease only. The broker's maintenance
+            # promotes the queue and heartbeat observes that state; it cannot
+            # create a new lease if the broker has restarted.
+            result = self._heartbeat({
+                "lease_id": record.lease_id, "active": record.phase == "granted",
+                # If maintenance just promoted the queue, preserve its
+                # non-evictable loading state until the worker claims it.
+                "state": "inference_active" if record.phase == "granted" else "loading",
+                "vram_sample_mb": None,
+            })
+            status = result["status"]
+            if status in {"active", "queued"}:
+                return {"status": "granted" if status == "active" else "queued",
+                        "lease_id": record.lease_id, "evicted": []}
+            if status in {"dead", "released"}:
+                return {"status": "cancelled", "lease_id": None, "evicted": []}
+            record.phase = "unknown"
+            raise ScopeError(503, "broker outcome unresolved")
         record.phase = "unknown"
         response = self._upstream("/v1/acquire", identity | {
             "vram_mb": VRAM_MB, "gpu_priority": GPU_PRIORITY, "cpu_capable": False,
@@ -191,11 +215,13 @@ class ScopedGigaAM:
         status = result.get("status")
         if not isinstance(status, str) or status not in {"running", "cancelled", "not_found"}:
             raise ScopeError(503, "broker outcome unresolved")
-        if status in {"cancelled", "not_found"}:
-            if status == "not_found" and record.phase == "granted":
-                # A restart must not silently authorize a second reservation
-                # while an already-granted worker may still hold its model.
-                raise ScopeError(503, "broker outcome unresolved")
+        if status == "not_found":
+            # This record has reached the broker, including an acquisition
+            # whose reply was lost. A restarted broker may have lost its
+            # in-memory ledger. Absence cannot prove termination of work.
+            record.phase = "unknown"
+            raise ScopeError(503, "broker outcome unresolved")
+        if status == "cancelled":
             self._terminal(request_id, record, "cancelled")
         return {"status": status}
 
@@ -214,12 +240,21 @@ class ScopedGigaAM:
         _require(sample is None or _number(sample, minimum=0, maximum=VRAM_MB))
         if record.phase in {"released", "cancelled"}:
             return {"status": "released"}
-        result = self._upstream("/v1/heartbeat", payload)
+        try:
+            result = self._upstream("/v1/heartbeat", payload)
+        except ScopeError:
+            record.phase = "unknown"
+            raise
         status = result.get("status")
         if not isinstance(status, str) or status not in HEARTBEAT_STATUSES:
+            record.phase = "unknown"
             raise ScopeError(503, "broker outcome unresolved")
         if status in {"released", "dead"}:
             self._terminal(request_id, record, "released")
+        elif status == "unknown":
+            record.phase = "unknown"
+        elif status in {"active", "queued"}:
+            record.phase = "granted" if status == "active" else "queued"
         return {"status": status}
 
     def _release(self, route: str, payload: dict) -> dict:

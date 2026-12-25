@@ -58,9 +58,12 @@ path (zero broker-side wait) as the deployed GigaAM provider already does.
 Client ID, worker ID and request ID are scoped to the allocated UUID rather
 than trusted from requests. Only lease IDs actually returned to this profile
 may be touched, released or acknowledged. Only one unresolved reservation is
-allowed; before-acquire cancellation creates a local tombstone; malformed or
-unknown broker responses hold the reservation for reconciliation rather than
-admitting another request. Foreign eviction IDs are not returned. Request
+allowed; before-acquire cancellation creates a local tombstone. A known queued
+lease is polled through heartbeat, not another acquire: the upstream broker's
+idempotency ledger is in memory and may disappear on restart. Malformed or
+unknown broker responses and cancel not_found after any attempted acquisition
+hold the reservation for reconciliation rather than admitting another request
+or replaying an acquire with the same ID. Foreign eviction IDs are not returned. Request
 ledger, HTTP JSON body and heartbeat VRAM reports are bounded. The route does
 not expose model registration, status, or any management endpoint.
 
