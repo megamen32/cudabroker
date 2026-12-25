@@ -30,3 +30,13 @@ class ClientConfig:
     heartbeat_interval: float = field(default_factory=lambda: _env_float("CUDABROKER_HEARTBEAT_INTERVAL", "5"))
     active_grace_seconds: float = field(default_factory=lambda: _env_float("CUDABROKER_ACTIVE_GRACE_SECONDS", "30"))
     required: bool = field(default_factory=lambda: _env_bool("CUDABROKER_REQUIRED", "0"))
+
+    unix_socket: str = field(default_factory=lambda: _env("CUDABROKER_UNIX_SOCKET", ""))
+
+    def __post_init__(self) -> None:
+        if self.unix_socket:
+            if not os.path.isabs(self.unix_socket) or "\x00" in self.unix_socket:
+                raise ValueError("CUDABROKER_UNIX_SOCKET must be an absolute socket path")
+            # A scoped job socket is an explicit broker boundary. Losing it
+            # must never grant a local/unmanaged lease.
+            object.__setattr__(self, "required", True)

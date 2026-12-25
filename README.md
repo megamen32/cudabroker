@@ -259,3 +259,18 @@ More detail: [docs/architecture.md](docs/architecture.md). Whisper integration e
 - Not a security boundary.
 - Not persistent: leases are in memory and reset when the broker restarts.
 - Not a perfect VRAM oracle. You should still provide realistic `vram_mb` values and tune them from real measurements.
+
+### Scoped Unix-socket client transport
+
+Set `CUDABROKER_UNIX_SOCKET` to an absolute path to an already-authorized,
+job-scoped HTTP-over-Unix-socket endpoint. Both synchronous and asynchronous
+clients send their existing broker protocol over that socket. In this mode,
+`CUDABROKER_URL` and inherited HTTP proxies are not used, broker-required
+mode is enforced even when `CUDABROKER_REQUIRED=0`, and an unavailable
+socket never grants an unmanaged local lease or falls back to TCP.
+
+This option changes only the client transport. It does not create a server
+listener or grant access to the broker. The deployment is responsible for
+providing and protecting the scoped socket, enforcing model and lease
+ownership, and connecting it to the existing authorized broker service.
+Do not mount a blanket broker or host runtime socket in a job.
