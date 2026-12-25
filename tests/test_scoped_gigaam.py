@@ -1,0 +1,260 @@
+from pathlib import Path
+import tempfile
+from threading import Thread
+from uuid import UUID
+
+import httpx
+import pytest
+
+from cudabroker.scoped_gigaam import (
+    GIGAAM_MODEL_ID, ScopedGigaAM, ScopeError, serve_socket,
+)
+
+
+def acquire(request_id="request-1", **changes):
+    return dict(model_id=GIGAAM_MODEL_ID, client_id="untrusted-client",
+                worker_id="untrusted-worker", request_id=request_id, vram_mb=2000,
+                gpu_priority=10, cpu_capable=False, ttl_seconds=120, wait_seconds=0) | changes
+
+
+def cancel(request_id="request-1", **changes):
+    return dict(model_id=GIGAAM_MODEL_ID, client_id="untrusted-client",
+                worker_id="untrusted-worker", request_id=request_id) | changes
+
+
+class Broker:
+    def __init__(self):
+        self.calls = []
+        self.failed = False
+
+    def __call__(self, route, payload):
+        self.calls.append((route, payload))
+        if self.failed:
+            raise OSError("broker unavailable")
+        if route == "/v1/acquire":
+            return {"status": "granted", "lease_id": "lease-" + payload["request_id"],
+                    "evicted": ["foreign-lease"]}
+        if route == "/v1/cancel":
+            return {"status": "cancelled"}
+        if route == "/v1/heartbeat":
+            return {"status": "active"}
+        return {"ok": True}
+
+
+def scope(broker, profile=UUID(int=1)):
+    return ScopedGigaAM(profile, broker)
+
+
+def test_profile_rewrites_all_identity_and_does_not_leak_foreign_eviction():
+    broker = Broker()
+    scoped = scope(broker)
+    result = scoped.dispatch("/v1/acquire", acquire())
+    data = broker.calls[0][1]
+    assert data["client_id"] != "untrusted-client"
+    assert data["worker_id"] != "untrusted-worker"
+    assert data["request_id"] != "request-1"
+    assert data["model_id"] == "mesh-job-gigaam-v3"
+    assert result["evicted"] == []
+    assert scoped.dispatch("/v1/acquire", acquire()) == result
+    assert broker.calls[1][1] == data
+    another = scope(broker, UUID(int=2))
+    another.dispatch("/v1/acquire", acquire())
+    assert broker.calls[-1][1]["request_id"] != data["request_id"]
+    assert broker.calls[-1][1]["client_id"] != data["client_id"]
+
+
+@pytest.mark.parametrize("changes", [
+    {"model_id": "foreign"}, {"vram_mb": 2001}, {"vram_mb": 0},
+    {"gpu_priority": 11}, {"cpu_capable": True}, {"ttl_seconds": 121},
+    {"ttl_seconds": 0}, {"ttl_seconds": 119}, {"wait_seconds": 30}, {"vram_mb": float("nan")},
+    {"request_id": ""}, {"extra": "value"},
+])
+def test_rejects_non_gigaam_or_unbounded_acquisition(changes):
+    broker = Broker()
+    scoped = scope(broker)
+    with pytest.raises(ScopeError):
+        scoped.dispatch("/v1/acquire", acquire(**changes))
+    assert broker.calls == []
+
+
+@pytest.mark.parametrize("route", ["/v1/release", "/v1/evict_ack", "/v1/heartbeat"])
+def test_foreign_lease_cannot_be_modified(route):
+    broker = Broker()
+    scoped = scope(broker)
+    foreign = scope(broker, UUID(int=2)).dispatch("/v1/acquire", acquire())["lease_id"]
+    before = len(broker.calls)
+    payload = {"lease_id": foreign}
+    if route == "/v1/heartbeat":
+        payload |= {"active": False, "state": "loaded_idle", "vram_sample_mb": None}
+    with pytest.raises(ScopeError):
+        scoped.dispatch(route, payload)
+    assert len(broker.calls) == before
+
+
+def test_owned_lease_lifecycle_and_single_outstanding_request():
+    broker = Broker()
+    scoped = scope(broker)
+    lease = scoped.dispatch("/v1/acquire", acquire())["lease_id"]
+    with pytest.raises(ScopeError):
+        scoped.dispatch("/v1/acquire", acquire("request-2"))
+    assert scoped.dispatch("/v1/heartbeat", {"lease_id": lease, "active": True,
+                                            "state": "inference_active", "vram_sample_mb": 1800}) == {"status": "active"}
+    assert scoped.dispatch("/v1/release", {"lease_id": lease}) == {"ok": True}
+    assert scoped.dispatch("/v1/release", {"lease_id": lease}) == {"ok": True}
+    assert scoped.dispatch("/v1/acquire", acquire("request-2"))["status"] == "granted"
+
+
+def test_cancellation_tombstone_and_identity_binding():
+    broker = Broker()
+    scoped = scope(broker)
+    assert scoped.dispatch("/v1/cancel", cancel("before")) == {"status": "cancelled"}
+    assert scoped.dispatch("/v1/acquire", acquire("before"))["status"] == "cancelled"
+    assert broker.calls == []
+    scoped.dispatch("/v1/acquire", acquire())
+    scoped.dispatch("/v1/cancel", cancel(client_id="forged", worker_id="forged"))
+    assert broker.calls[0][1]["request_id"] == broker.calls[1][1]["request_id"]
+    assert broker.calls[0][1]["client_id"] == broker.calls[1][1]["client_id"]
+
+
+def test_unknown_acquisition_does_not_allow_new_reservation():
+    broker = Broker()
+    scoped = scope(broker)
+    broker.failed = True
+    with pytest.raises(ScopeError):
+        scoped.dispatch("/v1/acquire", acquire())
+    broker.failed = False
+    with pytest.raises(ScopeError):
+        scoped.dispatch("/v1/acquire", acquire("other"))
+    assert scoped.dispatch("/v1/cancel", cancel()) == {"status": "cancelled"}
+    assert scoped.dispatch("/v1/acquire", acquire("other"))["status"] == "granted"
+
+
+def test_no_management_routes():
+    broker = Broker()
+    scoped = scope(broker)
+    for route in ["/v1/status", "/v1/register", "/v1/health", "/admin"]:
+        with pytest.raises(ScopeError):
+            scoped.dispatch(route, {})
+    assert broker.calls == []
+
+
+def test_real_socket_private_mode_and_cleanup():
+    broker = Broker()
+    with tempfile.TemporaryDirectory(prefix="cb-scope-", dir="/tmp") as tmp:
+        directory = Path(tmp).resolve()
+        with serve_socket(directory, scope(broker)) as server:
+            path = directory / "gigaam.sock"
+            assert path.stat().st_mode & 0o777 == 0o600
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                with httpx.Client(transport=httpx.HTTPTransport(uds=str(path)), trust_env=False) as client:
+                    result = client.post("http://localhost/v1/acquire", json=acquire())
+                    assert result.status_code == 200
+                    assert client.get("http://localhost/v1/status").status_code == 404
+                    assert client.post("http://localhost/v1/release", json={"lease_id": "foreign"}).status_code == 403
+                    assert client.post("http://localhost/v1/release", json={"lease_id": result.json()["lease_id"]}).status_code == 200
+            finally:
+                server.shutdown()
+                thread.join(timeout=3)
+        assert not path.exists()
+
+
+def test_socket_path_must_be_private_and_never_replace_existing_file():
+    broker = Broker()
+    with tempfile.TemporaryDirectory(prefix="cb-scope-", dir="/tmp") as tmp:
+        directory = Path(tmp).resolve()
+        directory.chmod(0o755)
+        with pytest.raises(ScopeError):
+            with serve_socket(directory, scope(broker)):
+                pass
+        directory.chmod(0o700)
+        path = directory / "gigaam.sock"
+        path.write_text("must survive")
+        with pytest.raises(ScopeError):
+            with serve_socket(directory, scope(broker)):
+                pass
+        assert path.read_text() == "must survive"
+
+
+def test_actual_cancellable_client_uses_profile_socket(monkeypatch):
+    from cudabroker_client.lease import CancellableAcquisition
+    broker = Broker()
+    with tempfile.TemporaryDirectory(prefix="cb-scope-", dir="/tmp") as tmp:
+        directory = Path(tmp).resolve()
+        with serve_socket(directory, scope(broker)) as server:
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                monkeypatch.setenv("CUDABROKER_UNIX_SOCKET", str(directory / "gigaam.sock"))
+                monkeypatch.setenv("CUDABROKER_URL", "http://unused.invalid")
+                acquisition = CancellableAcquisition(
+                    GIGAAM_MODEL_ID, vram_mb=2000, gpu_priority=10,
+                    cpu_capable=False, ttl_seconds=120, client_id="gigaam-provider",
+                    worker_id="container:42", request_id="real-client-fixture",
+                )
+                outcome = acquisition.acquire()
+                assert outcome.status == "granted"
+                assert acquisition.claim()
+                assert outcome.lease.touch(active=True, vram_sample_mb=1500) == "active"
+                outcome.lease.release()
+            finally:
+                server.shutdown()
+                thread.join(timeout=3)
+    assert [route for route, _ in broker.calls] == ["/v1/acquire", "/v1/heartbeat", "/v1/release"]
+    assert broker.calls[0][1]["request_id"] != "real-client-fixture"
+
+
+@pytest.mark.parametrize("status", ["running", "not_found"])
+def test_cancel_does_not_free_previously_granted_unknown_work(status):
+    broker = Broker()
+    scoped = scope(lambda route, data: {"status": status} if route == "/v1/cancel" else broker(route, data))
+    scoped.dispatch("/v1/acquire", acquire())
+    if status == "running":
+        assert scoped.dispatch("/v1/cancel", cancel()) == {"status": "running"}
+    else:
+        with pytest.raises(ScopeError):
+            scoped.dispatch("/v1/cancel", cancel())
+    with pytest.raises(ScopeError):
+        scoped.dispatch("/v1/acquire", acquire("second"))
+
+
+def test_invalid_upstream_reply_keeps_reservation_quarantined():
+    broker = Broker()
+    scoped = scope(lambda route, data: {"status": []} if route == "/v1/acquire" else broker(route, data))
+    with pytest.raises(ScopeError):
+        scoped.dispatch("/v1/acquire", acquire())
+    with pytest.raises(ScopeError):
+        scoped.dispatch("/v1/acquire", acquire("second"))
+
+
+def test_invalid_heartbeat_budget_or_state_never_reaches_broker():
+    broker = Broker()
+    scoped = scope(broker)
+    lease = scoped.dispatch("/v1/acquire", acquire())["lease_id"]
+    for sample, state in [(2001, "loaded_idle"), (-1, "loaded_idle"), (None, "cpu")]:
+        with pytest.raises(ScopeError):
+            scoped.dispatch("/v1/heartbeat", {"lease_id": lease, "active": False,
+                                               "state": state, "vram_sample_mb": sample})
+    assert len(broker.calls) == 1
+
+
+def test_oversized_or_duplicate_json_rejected_and_close_does_not_release():
+    broker = Broker()
+    with tempfile.TemporaryDirectory(prefix="cb-scope-", dir="/tmp") as tmp:
+        directory = Path(tmp).resolve()
+        with serve_socket(directory, scope(broker)) as server:
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                with httpx.Client(transport=httpx.HTTPTransport(uds=str(directory / "gigaam.sock")),
+                                  trust_env=False) as client:
+                    assert client.post("http://localhost/v1/acquire", json={"large": "x"*5000}).status_code == 413
+                    assert client.post("http://localhost/v1/acquire", content='{"request_id":"a","request_id":"b"}',
+                                       headers={"Content-Type":"application/json"}).status_code == 400
+                    assert client.post("http://localhost/v1/acquire", json=acquire()).status_code == 200
+            finally:
+                server.shutdown()
+                thread.join(timeout=3)
+    # Closing a socket is not evidence that its worker or GPU model stopped.
+    assert [name for name, _ in broker.calls] == ["/v1/acquire"]
