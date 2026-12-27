@@ -52,6 +52,7 @@ class ManagedModel(Generic[T]):
         self._thread: threading.Thread | None = None
         self._lock = threading.RLock()
         self._active_until = 0.0
+        self._held_until = 0.0
         self._active_count = 0
 
     def __enter__(self) -> T:
@@ -180,7 +181,7 @@ class ManagedModel(Generic[T]):
                 with self._lock:
                     if not self.lease:
                         return
-                    active = self._active_count > 0 or time.time() < self._active_until
+                    active = self._active_count > 0 or time.time() < self._active_until or self.held
                     state = "inference_active" if active else "loaded_idle"
                     # A heartbeat reports activity; it must never prolong it.
                     status = self.lease.touch(active=active, state=state)
@@ -189,6 +190,28 @@ class ManagedModel(Generic[T]):
                         return
             except Exception as e:
                 log.warning("cudabroker heartbeat failed for %s: %s", self.model_id, e)
+
+    @property
+    def held(self) -> bool:
+        return time.time() < self._held_until
+
+    def hold(self, seconds: float) -> float:
+        """Keep the loaded model on the GPU for at least this many seconds.
+
+        Until then the broker sees the lease as in use, so neither the idle TTL
+        nor another model's request can unload it. The idle TTL starts to count
+        when the hold ends. A shorter hold never cuts a longer one; release()
+        ends it. Returns the wall-clock time at which the hold ends.
+        """
+        with self._lock:
+            if self.current_device != "cuda" or not self.lease:
+                raise RuntimeError(f"model {self.model_id} is not on the GPU")
+            self._held_until = max(self._held_until, time.time() + seconds)
+            status = self.lease.touch(active=True, state="inference_active")
+            if status in LOST_LEASE_STATUSES:
+                self._evict_to_cpu()
+                raise RuntimeError(f"GPU lease lost for {self.model_id}: {status}")
+            return self._held_until
 
     def touch(self, active: bool = True, vram_sample_mb: float | None = None, state: str | None = None) -> str:
         with self._lock:
@@ -200,6 +223,8 @@ class ManagedModel(Generic[T]):
                 except Exception:
                     self._active_until = max(self._active_until, time.time() + 30.0)
                 state = state or "inference_active"
+            elif self.held and state in (None, "loaded_idle"):
+                active, state = True, "inference_active"
             elif state is None:
                 state = "loaded_idle"
             status = self.lease.touch(active=active, vram_sample_mb=vram_sample_mb, state=state)
@@ -234,9 +259,7 @@ class ManagedModel(Generic[T]):
             self._active_until = 0.0
             if not self.lease:
                 return
-            status = self.lease.touch(active=False, state="loaded_idle")
-            if status in LOST_LEASE_STATUSES:
-                self._evict_to_cpu()
+            self.touch(active=False)
 
     @contextmanager
     def inference(self) -> Iterator[T]:
@@ -253,6 +276,7 @@ class ManagedModel(Generic[T]):
             self.model = None
             self.current_device = "evicted"
             self._active_count = 0
+            self._held_until = 0.0
             lease = self.lease
             cm = self._cm
             self.lease = None
@@ -300,6 +324,7 @@ class ManagedModel(Generic[T]):
             self.current_device = "unloaded"
             self._active_count = 0
             self._active_until = 0.0
+            self._held_until = 0.0
             self._empty_cuda_cache()
             if self.lease:
                 self.lease.release()
