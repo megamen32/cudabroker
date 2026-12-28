@@ -25,7 +25,8 @@ leaves and who answers while it loads. The service reads the file named by
 | `threads` | 0 or more | `0` (library default) | CPU threads of a CPU model |
 
 CPU models, and GPU models with `keep_in_ram` or `unload: never`, load when the
-service starts, the CPU ones first. A mistake in the file stops the service at
+service starts, the CPU ones first, in the order of the file: put the smallest
+one first, it covers for the others. A mistake in the file stops the service at
 start with the name of the model and the setting.
 
 ## Use in a service

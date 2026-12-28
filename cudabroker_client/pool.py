@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from contextlib import contextmanager
 from typing import Callable, Generic, Iterator, TypeVar
 
@@ -53,6 +54,8 @@ class ModelPool:
         self.entries: dict[str, object] = {}
         self._loading: dict[str, threading.Thread] = {}
         self._lock = threading.Lock()
+        self._standbys_loaded = threading.Event()
+        self._standbys_loaded.set()  # until start() has something to load
 
     def setting(self, name: str) -> ModelSettings:
         return self.settings.get(name) or ModelSettings(unload="on_demand")
@@ -67,9 +70,12 @@ class ModelPool:
                and (self.setting(name).keep_in_ram or self.setting(name).unload == "never")]
 
         def run() -> None:
-            for name in cpu + gpu:  # the standbys first: they cover for the rest
-                thread = self.load(name)
-                thread.join()
+            for name in cpu:  # the standbys first: they cover for the rest
+                self.load(name).join()
+            self._standbys_loaded.set()
+            for name in gpu:
+                self.load(name).join()
+        self._standbys_loaded.clear()
         threading.Thread(target=run, name="model-pool-start", daemon=True).start()
 
     def load(self, name: str) -> threading.Thread:
@@ -91,23 +97,35 @@ class ModelPool:
         except Exception:
             log.exception("cannot load %s", name)
 
-    def pick(self, name: str, serves: Callable[[str], bool] = lambda standby: True) -> str:
+    def pick(self, name: str, serves: Callable[[str], bool] = lambda standby: True,
+             cancelled: Callable[[], bool] = lambda: False) -> str:
         """Name the model that answers now. serves() tells whether a standby fits the request."""
         settings = self.setting(name)
         if not settings.standby:
             return name
         entry = self.entries[name]
-        if entry.ready and entry.reserve():
+
+        def usable() -> bool:
+            return entry.ready and entry.reserve()
+
+        def standby() -> str | None:
+            return next((other for other in settings.standby
+                         if other in self.entries and self.entries[other].ready and serves(other)), None)
+        if usable():
             return name
-        standby = next((other for other in settings.standby
-                        if other in self.entries and self.entries[other].ready and serves(other)), None)
-        if standby is None:
+        other = standby()
+        while other is None and not self._standbys_loaded.is_set() and not cancelled():
+            time.sleep(0.05)  # the service has just started: a standby comes long before the model
+            if usable():
+                return name
+            other = standby()
+        if other is None:
             return name
         self.load(name).join(settings.standby_after_ms / 1000)
-        if entry.ready and entry.reserve():
+        if usable():
             return name
-        log.info("%s is loading, %s answers", name, standby)
-        return standby
+        log.info("%s is loading, %s answers", name, other)
+        return other
 
     def release(self) -> None:
         for name, entry in self.entries.items():

@@ -157,3 +157,20 @@ def test_reserve_reports_a_lost_lease():
     assert not model.reserve()
     with pytest.raises(ValueError):
         ManagedModel("m", lambda: 1, to_ram=lambda m: None)
+
+
+def test_a_request_at_startup_waits_for_the_standby_not_for_the_model():
+    big, gate = SlowModel(), threading.Event()
+    models = pool(big, ResidentModel(lambda: gate.wait(5) and "cpu"))
+    models.start()
+    threading.Timer(0.1, gate.set).start()
+    assert models.pick("big") == "small0"
+    big.gate.set()
+
+
+def test_a_cancelled_request_does_not_wait_for_the_startup():
+    gate = threading.Event()
+    models = pool(SlowModel(), ResidentModel(lambda: gate.wait(5) and "cpu"))
+    models.start()
+    assert models.pick("big", cancelled=lambda: True) == "big"
+    gate.set()
