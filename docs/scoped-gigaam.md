@@ -49,8 +49,10 @@ arguments alone do not provide lifecycle supervision.
 The facade recognizes the worker's `whisper-gigaam-v3` model, maps it to the
 dedicated fixed broker model `mesh-job-gigaam-v3` (not the legacy provider's
 registration), and permits only acquire/cancel/heartbeat/release/evict_ack.
-Acquisition has fixed 2000 MiB, priority 10, CPU capability false, 120-second
-TTL, and zero broker-side wait. The host operator must verify the dedicated
+Acquisition has fixed 2000 MiB, priority 10, CPU capability false,
+and zero broker-side wait. The broker evicts loaded idle models only when
+needed by other work, while the job supervisor owns the job lifecycle.
+The request schema rejects obsolete TTL fields. The host operator must verify the dedicated
 model is reserved for this path and that its actual broker registration and
 MeshCompute GPU budget agree. The worker must use its cancellable acquisition
 path (zero broker-side wait) as the deployed GigaAM provider already does.

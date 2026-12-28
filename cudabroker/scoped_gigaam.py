@@ -28,17 +28,16 @@ import httpx
 
 GIGAAM_MODEL_ID = "whisper-gigaam-v3"
 # Distinct fixed broker identity avoids inheriting the legacy provider's model
-# registration (older provider could enable CPU fallback or a longer TTL).
+# registration (older provider could enable CPU fallback).
 BROKER_MODEL_ID = "mesh-job-gigaam-v3"
 VRAM_MB = 2000
-MAX_TTL_SECONDS = 120
 GPU_PRIORITY = 10
 MAX_RECORDS = 4096
 MAX_BODY_BYTES = 4096
 IDENTITY_PART = re.compile(r"[A-Za-z0-9_.:-]{1,128}\Z")
 ACQUIRE_FIELDS = {
     "model_id", "client_id", "worker_id", "request_id", "vram_mb",
-    "gpu_priority", "cpu_capable", "ttl_seconds", "wait_seconds",
+    "gpu_priority", "cpu_capable", "wait_seconds",
 }
 CANCEL_FIELDS = {"model_id", "client_id", "worker_id", "request_id"}
 HEARTBEAT_FIELDS = {"lease_id", "active", "state", "vram_sample_mb"}
@@ -68,7 +67,6 @@ def _text(value) -> bool:
 @dataclass
 class _Request:
     identity: dict
-    ttl_seconds: float | None = None
     lease_id: str | None = None
     phase: str = "new"
 
@@ -141,20 +139,13 @@ class ScopedGigaAM:
         _require(type(payload["vram_mb"]) in {int, float} and payload["vram_mb"] == VRAM_MB)
         _require(type(payload["gpu_priority"]) is int and payload["gpu_priority"] == GPU_PRIORITY)
         _require(payload["cpu_capable"] is False)
-        _require(_number(payload["ttl_seconds"], minimum=1, maximum=MAX_TTL_SECONDS))
-        # Broker model registration is keyed by model ID. Keep the canonical
-        # TTL invariant across job profiles, rather than accepting a first
-        # caller's different registration for every subsequent job.
-        _require(payload["ttl_seconds"] == MAX_TTL_SECONDS)
         _require(type(payload["wait_seconds"]) in {int, float} and payload["wait_seconds"] == 0)
         request_id = payload["request_id"]
         record = self._record(request_id, identity)
         if record.phase in {"cancelled", "released"}:
             return {"status": "cancelled", "lease_id": None, "evicted": []}
-        _require(record.ttl_seconds is None or record.ttl_seconds == payload["ttl_seconds"])
         if self._active not in (None, request_id):
             raise ScopeError(409, "another acquisition is unresolved")
-        record.ttl_seconds = payload["ttl_seconds"]
         self._active = request_id
         if record.phase == "unknown":
             # A lost response may already have granted a reservation. Broker
@@ -183,7 +174,7 @@ class ScopedGigaAM:
         record.phase = "unknown"
         response = self._upstream("/v1/acquire", identity | {
             "vram_mb": VRAM_MB, "gpu_priority": GPU_PRIORITY, "cpu_capable": False,
-            "ttl_seconds": record.ttl_seconds, "wait_seconds": 0,
+            "wait_seconds": 0,
         })
         status = response.get("status")
         lease = response.get("lease_id")

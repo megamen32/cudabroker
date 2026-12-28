@@ -14,7 +14,7 @@ from cudabroker.scoped_gigaam import (
 def acquire(request_id="request-1", **changes):
     return dict(model_id=GIGAAM_MODEL_ID, client_id="untrusted-client",
                 worker_id="untrusted-worker", request_id=request_id, vram_mb=2000,
-                gpu_priority=10, cpu_capable=False, ttl_seconds=120, wait_seconds=0) | changes
+                gpu_priority=10, cpu_capable=False, wait_seconds=0) | changes
 
 
 def cancel(request_id="request-1", **changes):
@@ -67,7 +67,7 @@ def test_profile_rewrites_all_identity_and_does_not_leak_foreign_eviction():
 @pytest.mark.parametrize("changes", [
     {"model_id": "foreign"}, {"vram_mb": 2001}, {"vram_mb": 0},
     {"gpu_priority": 11}, {"cpu_capable": True}, {"ttl_seconds": 121},
-    {"ttl_seconds": 0}, {"ttl_seconds": 119}, {"wait_seconds": 30}, {"vram_mb": float("nan")},
+    {"ttl_seconds": 0}, {"ttl_seconds": 120}, {"wait_seconds": 30}, {"vram_mb": float("nan")},
     {"request_id": ""}, {"extra": "value"},
 ])
 def test_rejects_non_gigaam_or_unbounded_acquisition(changes):
