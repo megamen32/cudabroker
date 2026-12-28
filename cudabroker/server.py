@@ -28,7 +28,6 @@ class RegisterRequest(BaseModel):
     vram_mb: float | None = None
     gpu_priority: int = 0
     cpu_capable: bool = False
-    ttl_seconds: float = Field(default_factory=lambda: config.default_ttl_seconds)
 
 
 class AcquireRequest(RegisterRequest):
@@ -93,14 +92,13 @@ def register(req: RegisterRequest):
         declared_vram_mb=req.vram_mb,
         gpu_priority=req.gpu_priority,
         cpu_capable=req.cpu_capable,
-        ttl_seconds=req.ttl_seconds,
     ))
     return {"ok": True, "model": model.__dict__}
 
 
 @app.post("/v1/acquire", response_model=AcquireResponse)
 async def acquire(req: AcquireRequest):
-    store.ensure_model(req.model_id, req.client_id, req.vram_mb, req.gpu_priority, req.cpu_capable, req.ttl_seconds)
+    store.ensure_model(req.model_id, req.client_id, req.vram_mb, req.gpu_priority, req.cpu_capable)
     deadline = time.time() + max(0.0, req.wait_seconds)
     result = policy.acquire(req.model_id, req.client_id, req.worker_id, req.request_id)
     if result.status == "cancelled":

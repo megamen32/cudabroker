@@ -29,7 +29,7 @@ class AsyncManagedModel(Generic[T]):
     """Async mirror of ManagedModel for asyncio/FastAPI services."""
 
     def __init__(self, model_id: str, loader: Callable[[], MaybeAwaitable[T]], vram_mb: float | None = None,
-                 gpu_priority: int = 0, cpu_capable: bool = False, ttl_seconds: float = 600,
+                 gpu_priority: int = 0, cpu_capable: bool = False,
                  cpu_fallback: Callable[[], MaybeAwaitable[T]] | None = None, client_id: str | None = None,
                  worker_id: str | None = None):
         self.model_id = model_id
@@ -37,7 +37,6 @@ class AsyncManagedModel(Generic[T]):
         self.vram_mb = vram_mb
         self.gpu_priority = gpu_priority
         self.cpu_capable = cpu_capable
-        self.ttl_seconds = ttl_seconds
         self.cpu_fallback = cpu_fallback
         self.client_id = client_id
         self.worker_id = worker_id
@@ -87,8 +86,7 @@ class AsyncManagedModel(Generic[T]):
                     self.vram_mb,
                     self.gpu_priority,
                     self.cpu_capable,
-                    self.ttl_seconds,
-                    self.client_id,
+                    client_id=self.client_id,
                     worker_id=self.worker_id,
                 )
                 self.lease = await self._cm.__aenter__()

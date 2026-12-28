@@ -22,7 +22,6 @@ class BrokerConfig:
     sample_interval: float = float(os.getenv("CUDABROKER_SAMPLE_INTERVAL", "1.5"))
     gpu_sampler: str = os.getenv("CUDABROKER_GPU_SAMPLER", "auto").strip().lower()
     lease_timeout: float = float(os.getenv("CUDABROKER_LEASE_TIMEOUT", "20"))
-    default_ttl_seconds: float = float(os.getenv("CUDABROKER_DEFAULT_TTL_SECONDS", "600"))
     stats_limit: int = int(os.getenv("CUDABROKER_STATS_LIMIT", "200"))
     cancellation_horizon: float = float(os.getenv("CUDABROKER_CANCELLATION_HORIZON", "600"))
     cancellation_limit: int = int(os.getenv("CUDABROKER_CANCELLATION_LIMIT", "10000"))

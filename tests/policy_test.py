@@ -33,8 +33,8 @@ def test_strict_one_at_a_time():
 def test_evict_low_priority_cpu_capable_goes_evicting_not_free():
     s, p = mk()
     s.set_gpu(total_mb=5000, free_mb=5000)
-    s.register(ModelInfo("low", "c", declared_vram_mb=4500, gpu_priority=1, cpu_capable=True, ttl_seconds=600))
-    s.register(ModelInfo("new", "c", declared_vram_mb=4000, gpu_priority=9, cpu_capable=False, ttl_seconds=600))
+    s.register(ModelInfo("low", "c", declared_vram_mb=4500, gpu_priority=1, cpu_capable=True))
+    s.register(ModelInfo("new", "c", declared_vram_mb=4000, gpu_priority=9, cpu_capable=False))
     assert p.acquire("low", "c").status == "granted"
     low = s.active_leases()[0]
     low.state = "loaded_idle"
@@ -48,8 +48,8 @@ def test_evict_low_priority_cpu_capable_goes_evicting_not_free():
 def test_release_after_evict_allows_promotion():
     s, p = mk()
     s.set_gpu(total_mb=5000, free_mb=5000)
-    s.register(ModelInfo("low", "c", declared_vram_mb=4500, gpu_priority=1, cpu_capable=True, ttl_seconds=600))
-    s.register(ModelInfo("new", "c", declared_vram_mb=4000, gpu_priority=9, cpu_capable=False, ttl_seconds=600))
+    s.register(ModelInfo("low", "c", declared_vram_mb=4500, gpu_priority=1, cpu_capable=True))
+    s.register(ModelInfo("new", "c", declared_vram_mb=4000, gpu_priority=9, cpu_capable=False))
     p.acquire("low", "c")
     low = s.active_leases()[0]
     low.state = "loaded_idle"
@@ -60,18 +60,17 @@ def test_release_after_evict_allows_promotion():
     assert s.leases[r.lease.lease_id].status == "active"
 
 
-def test_ttl_evict_only_idle():
+def test_idle_model_stays_until_another_needs_the_room():
     s, p = mk()
-    s.register(ModelInfo("a", "c", declared_vram_mb=1000, cpu_capable=True, ttl_seconds=0.01))
+    s.register(ModelInfo("a", "c", declared_vram_mb=7000))
     p.acquire("a", "c")
     l = s.active_leases()[0]
-    l.last_active = time.time() - 1
-    l.state = "inference_active"
-    s.register(ModelInfo("b", "c", declared_vram_mb=1000))
-    p.acquire("b", "c")
-    assert l.status == "active"
     l.state = "loaded_idle"
-    p.acquire("c", "c")
+    l.last_active = time.time() - 7 * 86400
+    p.try_promote_queue()
+    assert l.status == "active"
+    s.register(ModelInfo("b", "c", declared_vram_mb=7000))
+    p.acquire("b", "c")
     assert l.status == "evicting"
 
 

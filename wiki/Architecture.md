@@ -28,7 +28,6 @@ client_id
 declared_vram_mb
 gpu_priority
 cpu_capable
-ttl_seconds
 ```
 
 ## Lease

@@ -32,15 +32,24 @@ class AcquisitionError(RuntimeError):
 
 class ManagedModel(Generic[T]):
     def __init__(self, model_id: str, loader: Callable[[], T], vram_mb: float | None = None,
-                 gpu_priority: int = 0, cpu_capable: bool = False, ttl_seconds: float = 600,
+                 gpu_priority: int = 0, cpu_capable: bool = False,
                  cpu_fallback: Callable[[], T] | None = None, client_id: str | None = None,
-                 worker_id: str | None = None):
+                 worker_id: str | None = None, to_ram: Callable[[T], None] | None = None,
+                 to_gpu: Callable[[T], None] | None = None, pinned: bool = False):
+        """to_ram and to_gpu keep the weights in RAM between two stays on the GPU:
+        to_ram frees the VRAM of a loaded model, to_gpu brings the same object
+        back. pinned: once loaded, no other model can push this one out."""
+        if (to_ram is None) != (to_gpu is None):
+            raise ValueError("to_ram and to_gpu go together")
+        self.to_ram = to_ram
+        self.to_gpu = to_gpu
+        self.pinned = pinned
+        self.parked: T | None = None
         self.model_id = model_id
         self.loader = loader
         self.vram_mb = vram_mb
         self.gpu_priority = gpu_priority
         self.cpu_capable = cpu_capable
-        self.ttl_seconds = ttl_seconds
         self.cpu_fallback = cpu_fallback
         self.client_id = client_id
         self.worker_id = worker_id
@@ -76,15 +85,14 @@ class ManagedModel(Generic[T]):
                     self.vram_mb,
                     self.gpu_priority,
                     self.cpu_capable,
-                    self.ttl_seconds,
-                    self.client_id,
+                    client_id=self.client_id,
                     worker_id=self.worker_id,
                 )
                 self.lease = self._cm.__enter__()
             else:
                 acquisition = acquisition or CancellableAcquisition(
                     self.model_id, self.vram_mb, self.gpu_priority, self.cpu_capable,
-                    self.ttl_seconds, self.client_id, worker_id=self.worker_id)
+                    client_id=self.client_id, worker_id=self.worker_id)
                 outcome = acquisition.acquire()
                 if outcome.status != "granted" or outcome.lease is None:
                     raise AcquisitionError(outcome)
@@ -121,7 +129,7 @@ class ManagedModel(Generic[T]):
             with self._loading_heartbeat():
                 # The first memory sample imports torch, slow from a cold disk.
                 before = memory_allocated_mb()
-                self.model = self.loader()
+                self.model = self._put_on_gpu()
                 after = memory_allocated_mb()
             sample = (after - before) if before is not None and after is not None and after >= before else self.vram_mb
             self.current_device = "cuda"
@@ -133,6 +141,24 @@ class ManagedModel(Generic[T]):
                 raise RuntimeError(f"GPU lease lost while loading {self.model_id}: {status}")
             self._start_heartbeat()
             return self.model
+
+    def _put_on_gpu(self) -> T:
+        if self.parked is None:
+            return self.loader()
+        model = self.parked
+        self.to_gpu(model)
+        self.parked = None
+        return model
+
+    def _take_off_gpu(self) -> None:
+        """Free the VRAM; with to_ram the weights stay in RAM for the next load."""
+        model, self.model = self.model, None
+        if model is not None and self.current_device == "cuda" and self.to_ram is not None:
+            try:
+                self.to_ram(model)
+                self.parked = model
+            except Exception:
+                log.exception("cannot keep %s in RAM, it will load from disk", self.model_id)
 
     @contextmanager
     def _loading_heartbeat(self) -> Iterator[None]:
@@ -193,7 +219,15 @@ class ManagedModel(Generic[T]):
 
     @property
     def held(self) -> bool:
-        return time.time() < self._held_until
+        return self.pinned or time.time() < self._held_until
+
+    @property
+    def ready(self) -> bool:
+        return self.model is not None and self.current_device == "cuda"
+
+    def reserve(self) -> bool:
+        """Protect a loaded model from eviction until the coming inference starts."""
+        return self.touch(active=True) not in LOST_LEASE_STATUSES and self.ready
 
     def hold(self, seconds: float) -> float:
         """Keep the loaded model on the GPU for at least this many seconds.
@@ -273,7 +307,7 @@ class ManagedModel(Generic[T]):
         with self._lock:
             if self.current_device != "cuda":
                 return
-            self.model = None
+            self._take_off_gpu()
             self.current_device = "evicted"
             self._active_count = 0
             self._held_until = 0.0
@@ -320,7 +354,7 @@ class ManagedModel(Generic[T]):
                     self.lease.touch(active=False, state="unloading")
                 except Exception:
                     pass
-            self.model = None
+            self._take_off_gpu()
             self.current_device = "unloaded"
             self._active_count = 0
             self._active_until = 0.0
