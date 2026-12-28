@@ -52,18 +52,6 @@ class Policy:
         self.store.mark_evicting(lease.lease_id)
         return [lease.lease_id]
 
-    def _evict_idle_by_ttl(self) -> list[str]:
-        now = time.time()
-        expired = []
-        for lease in self.store.active_leases():
-            if not self._evictable(lease):
-                continue
-            model = self.store.models.get(lease.model_id)
-            ttl = model.ttl_seconds if model else self.config.default_ttl_seconds
-            if now - lease.last_active > ttl:
-                expired.append(lease)
-        return self._mark_one_idle(expired)
-
     def _evict_for(self, model_id: str) -> list[str]:
         # Eviction is asynchronous: VRAM remains reserved until the worker ACKs.
         # Mark one model only; the next ACK/maintenance pass recalculates fit.
@@ -91,7 +79,6 @@ class Policy:
                 self.try_promote_queue()
                 return AcquireResult(lease.status if lease.status == "active" else "queued", lease, [])
 
-            ttl_evicted = self._evict_idle_by_ttl()
             if self.config.strict:
                 if not self.store.reserving_leases():
                     return AcquireResult("granted", self.store.new_lease(model_id, client_id, "active", worker_id, request_id), [])
@@ -100,7 +87,7 @@ class Policy:
             if self.config.fits_concurrent and self._fits(model_id):
                 return AcquireResult("granted", self.store.new_lease(model_id, client_id, "active", worker_id, request_id), [])
 
-            evicted = ttl_evicted or self._evict_for(model_id)
+            evicted = self._evict_for(model_id)
             return AcquireResult("queued", self.store.new_lease(model_id, client_id, "queued", worker_id, request_id), evicted)
     def cancel(self, model_id: str, client_id: str, worker_id: str | None, request_id: str) -> str:
         with self.store.lock:
@@ -124,7 +111,6 @@ class Policy:
 
     def try_promote_queue(self) -> None:
         with self.store.lock:
-            ttl_evicted = self._evict_idle_by_ttl()
             queued = sorted(self.store.queued_leases(), key=lambda l: (l.created_at, l.lease_id))
             if not queued:
                 return
@@ -138,8 +124,7 @@ class Policy:
                     break
             if selected is None:
                 # Free one idle model per ACK cycle for the oldest waiter.
-                if not ttl_evicted:
-                    self._evict_for(queued[0].model_id)
+                self._evict_for(queued[0].model_id)
                 return
 
             index, lease = selected

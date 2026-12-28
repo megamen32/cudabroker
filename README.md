@@ -11,7 +11,8 @@ This is useful when one machine runs several independent GPU projects: Whisper/A
 - Local FastAPI broker with in-memory state.
 - Concurrent GPU leases when VRAM fits.
 - Optional strict mode: one GPU lease at a time.
-- Idle TTL and heartbeat timeout cleanup.
+- Idle models stay loaded until another model needs the room; dead clients are cleaned up by heartbeat timeout.
+- One [settings file](docs/model-settings.md) per service: device, unloading, weights kept in RAM, standby models.
 - Safe eviction: an evicting model still reserves VRAM until `release` / `evict_ack` / heartbeat timeout.
 - Idempotent acquire via `worker_id` + `request_id`, so retries do not duplicate queue entries.
 - Sync client API: `gpu_lease`, `ManagedModel`.
@@ -41,7 +42,7 @@ A typical lifecycle:
 3. Service loads its model after the lease is granted.
 4. Service sends heartbeats: `loading`, `loaded_idle`, `inference_active`, `unloading`.
 5. On eviction, service unloads CUDA memory, optionally falls back to CPU, and sends `evict_ack`.
-6. On shutdown or TTL unload, service sends `release`.
+6. On shutdown, service sends `release`.
 
 ## Install
 
@@ -113,7 +114,6 @@ whisper_model = ManagedModel(
     vram_mb=5200,
     gpu_priority=8,
     cpu_capable=False,
-    ttl_seconds=900,
     client_id="whisper",
 )
 

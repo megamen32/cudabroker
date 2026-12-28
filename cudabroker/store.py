@@ -30,7 +30,6 @@ class ModelInfo:
     declared_vram_mb: float | None = None
     gpu_priority: int = 0
     cpu_capable: bool = False
-    ttl_seconds: float = 600
 
 
 @dataclass
@@ -91,11 +90,10 @@ class BrokerStore:
         declared_vram_mb: float | None = None,
         gpu_priority: int = 0,
         cpu_capable: bool = False,
-        ttl_seconds: float = 600,
     ) -> ModelInfo:
         with self.lock:
             if model_id not in self.models:
-                self.register(ModelInfo(model_id, client_id, declared_vram_mb, gpu_priority, cpu_capable, ttl_seconds))
+                self.register(ModelInfo(model_id, client_id, declared_vram_mb, gpu_priority, cpu_capable))
             return self.models[model_id]
 
     def find_request_lease(

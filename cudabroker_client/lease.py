@@ -52,14 +52,14 @@ class AcquisitionOutcome:
 
 class CancellableAcquisition:
     def __init__(self, model_id: str, vram_mb: float | None = None, gpu_priority: int = 0,
-                 cpu_capable: bool = False, ttl_seconds: float = 600,
+                 cpu_capable: bool = False,
                  client_id: str | None = None, wait_seconds: float = 15,
                  worker_id: str | None = None, request_id: str | None = None,
                  transport: BrokerTransport | None = None):
         cfg = ClientConfig()
         self.transport = transport or BrokerTransport(cfg)
         self.payload = _acquire_payload(cfg, model_id, vram_mb, gpu_priority, cpu_capable,
-                                        ttl_seconds, client_id, wait_seconds, worker_id, request_id)
+                                        client_id, wait_seconds, worker_id, request_id)
         self.payload["wait_seconds"] = 0
         self.retry_interval = min(2.0, max(0.25, wait_seconds / 5))
         self.cancelled = Event()
@@ -180,7 +180,6 @@ def _acquire_payload(
     vram_mb: float | None,
     gpu_priority: int,
     cpu_capable: bool,
-    ttl_seconds: float,
     client_id: str | None,
     wait_seconds: float,
     worker_id: str | None,
@@ -194,20 +193,19 @@ def _acquire_payload(
         "vram_mb": vram_mb,
         "gpu_priority": gpu_priority,
         "cpu_capable": cpu_capable,
-        "ttl_seconds": ttl_seconds,
         "wait_seconds": wait_seconds,
     }
 
 
 @contextmanager
 def gpu_lease(model_id: str, vram_mb: float | None = None, gpu_priority: int = 0,
-              cpu_capable: bool = False, ttl_seconds: float = 600,
+              cpu_capable: bool = False,
               client_id: str | None = None, wait_seconds: float = 15,
               worker_id: str | None = None, request_id: str | None = None) -> Iterator[LeaseHandle]:
     cfg = ClientConfig()
     transport = BrokerTransport(cfg)
     payload = _acquire_payload(
-        cfg, model_id, vram_mb, gpu_priority, cpu_capable, ttl_seconds,
+        cfg, model_id, vram_mb, gpu_priority, cpu_capable,
         client_id, wait_seconds, worker_id, request_id,
     )
     resp = transport.post("/v1/acquire", payload)
@@ -234,13 +232,13 @@ def gpu_lease(model_id: str, vram_mb: float | None = None, gpu_priority: int = 0
 
 @asynccontextmanager
 async def gpu_lease_async(model_id: str, vram_mb: float | None = None, gpu_priority: int = 0,
-                          cpu_capable: bool = False, ttl_seconds: float = 600,
+                          cpu_capable: bool = False,
                           client_id: str | None = None, wait_seconds: float = 15,
                           worker_id: str | None = None, request_id: str | None = None) -> AsyncIterator[AsyncLeaseHandle]:
     cfg = ClientConfig()
     transport = AsyncBrokerTransport(cfg)
     payload = _acquire_payload(
-        cfg, model_id, vram_mb, gpu_priority, cpu_capable, ttl_seconds,
+        cfg, model_id, vram_mb, gpu_priority, cpu_capable,
         client_id, wait_seconds, worker_id, request_id,
     )
     resp = await transport.post("/v1/acquire", payload)

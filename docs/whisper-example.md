@@ -12,7 +12,6 @@ mm = ManagedModel(
     vram_mb=5200,
     gpu_priority=8,
     cpu_capable=False,
-    ttl_seconds=900,
     client_id="whisper",
 )
 
