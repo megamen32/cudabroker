@@ -174,3 +174,13 @@ def test_a_cancelled_request_does_not_wait_for_the_startup():
     models.start()
     assert models.pick("big", cancelled=lambda: True) == "big"
     gate.set()
+
+
+def test_only_the_first_request_of_a_load_waits_for_the_model():
+    big = SlowModel()
+    models = pool(big, loaded(), after=300)
+    assert models.pick("big") == "small0"
+    started = time.monotonic()
+    assert models.pick("big") == "small0"
+    assert time.monotonic() - started < 0.2
+    big.gate.set()

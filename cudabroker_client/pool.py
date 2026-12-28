@@ -53,6 +53,7 @@ class ModelPool:
         self.settings = settings
         self.entries: dict[str, object] = {}
         self._loading: dict[str, threading.Thread] = {}
+        self._loading_since: dict[str, float] = {}
         self._lock = threading.Lock()
         self._standbys_loaded = threading.Event()
         self._standbys_loaded.set()  # until start() has something to load
@@ -84,7 +85,7 @@ class ModelPool:
             thread = self._loading.get(name)
             if thread is None or not thread.is_alive():
                 thread = threading.Thread(target=self._load, args=(name,), name=f"load-{name}", daemon=True)
-                self._loading[name] = thread
+                self._loading[name], self._loading_since[name] = thread, time.monotonic()
                 thread.start()
             return thread
 
@@ -121,7 +122,8 @@ class ModelPool:
             other = standby()
         if other is None:
             return name
-        self.load(name).join(settings.standby_after_ms / 1000)
+        loading = self.load(name)  # only the first request of a load waits for it
+        loading.join(max(0.0, self._loading_since[name] + settings.standby_after_ms / 1000 - time.monotonic()))
         if usable():
             return name
         log.info("%s is loading, %s answers", name, other)
