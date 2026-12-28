@@ -191,7 +191,7 @@ def test_actual_cancellable_client_uses_profile_socket(monkeypatch):
                 monkeypatch.setenv("CUDABROKER_URL", "http://unused.invalid")
                 acquisition = CancellableAcquisition(
                     GIGAAM_MODEL_ID, vram_mb=2000, gpu_priority=10,
-                    cpu_capable=False, ttl_seconds=120, client_id="gigaam-provider",
+                    cpu_capable=False, client_id="gigaam-provider",
                     worker_id="container:42", request_id="real-client-fixture",
                 )
                 outcome = acquisition.acquire()
@@ -204,6 +204,7 @@ def test_actual_cancellable_client_uses_profile_socket(monkeypatch):
                 thread.join(timeout=3)
     assert [route for route, _ in broker.calls] == ["/v1/acquire", "/v1/heartbeat", "/v1/release"]
     assert broker.calls[0][1]["request_id"] != "real-client-fixture"
+    assert "ttl_seconds" not in broker.calls[0][1]
 
 
 @pytest.mark.parametrize("status", ["running", "not_found"])
